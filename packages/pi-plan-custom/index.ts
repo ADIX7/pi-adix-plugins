@@ -23,6 +23,9 @@ type PlanMode = "off" | "plan" | "plan-strict";
 
 const WRITE_TOOLS = ["write", "edit"];
 
+/** custom entry type holding the pre-plan tool list, so /tree jumps can restore it */
+const PLAN_TOOLS_ENTRY = "plan-tools";
+
 const PLAN_STRICT_TOOLS = [
   "read",
   "bash",
@@ -85,7 +88,10 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 
   let planMode: PlanMode = "off";
   let lastMessagedMode: PlanMode | null = null;
-  let toolsBeforePlan: string[] | undefined;
+  /** Tool list as observed before this extension filtered it for the current runtime. */
+  let lastUnfilteredTools: string[] | undefined;
+  /** Mode last pushed to pi.setActiveTools(), which may differ from planMode mid-sync. */
+  let appliedMode: PlanMode | null = null;
 
   pi.registerFlag("plan", {
     description: "Start in plan mode (write disabled)",
@@ -99,33 +105,95 @@ export default function planModeExtension(pi: ExtensionAPI): void {
     default: false,
   });
 
-  function getActiveToolsForMode(mode: PlanMode): string[] {
-    if (mode === "off") {
-      const active = toolsBeforePlan ?? pi.getActiveTools();
-      toolsBeforePlan = undefined;
-      return active;
-    }
+  function resolveToolsForMode(
+    mode: PlanMode,
+    snapshot?: string[],
+  ): string[] {
+    if (mode === "off")
+      return snapshot ?? lastUnfilteredTools ?? pi.getActiveTools();
 
-    const active = (toolsBeforePlan ??= pi.getActiveTools());
+    const base = lastUnfilteredTools ?? pi.getActiveTools();
     if (mode === "plan-strict")
-      return active.filter((name) => PLAN_STRICT_TOOLS.includes(name));
-    return active.filter((name) => !WRITE_TOOLS.includes(name));
+      return base.filter((name) => PLAN_STRICT_TOOLS.includes(name));
+    return base.filter((name) => !WRITE_TOOLS.includes(name));
   }
 
-  function getLastMessagedModeFromSession(
-    ctx: ExtensionContext,
-  ): PlanMode | null {
-    const entries = ctx.sessionManager.getEntries();
+  /**
+   * Unfiltered tool list to snapshot when entering plan mode.
+   * Falls back to the remembered list when the live one is our own filtering,
+   * which happens when /tree lands on a plan branch.
+   */
+  function captureUnfilteredTools(): string[] {
+    const live = pi.getActiveTools();
+    if (appliedMode !== null && appliedMode !== "off" && lastUnfilteredTools)
+      return lastUnfilteredTools;
+    return live;
+  }
+
+  interface BranchState {
+    mode: PlanMode | null;
+    snapshot?: string[];
+  }
+
+  /**
+   * Reconstruct mode from the ACTIVE branch only. getEntries() would also see
+   * abandoned sibling branches and report a mode the current branch never had.
+   */
+  function readBranchState(ctx: ExtensionContext): BranchState {
+    const entries = ctx.sessionManager.getBranch();
+    const state: BranchState = { mode: null };
+
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i];
-      if (entry.type !== "custom_message") continue;
-      const customEntry = entry as { customType?: string };
-      if (customEntry.customType === "plan-strict-mode-enter")
-        return "plan-strict";
-      if (customEntry.customType === "plan-mode-enter") return "plan";
-      if (customEntry.customType === "plan-mode-exit") return "off";
+      if (state.mode === null && entry.type === "custom_message") {
+        const customType = (entry as { customType?: string }).customType;
+        if (customType === "plan-strict-mode-enter") state.mode = "plan-strict";
+        else if (customType === "plan-mode-enter") state.mode = "plan";
+        else if (customType === "plan-mode-exit") state.mode = "off";
+      }
+
+      if (
+        state.snapshot === undefined &&
+        entry.type === "custom" &&
+        (entry as { customType?: string }).customType === PLAN_TOOLS_ENTRY
+      ) {
+        const data = (entry as { data?: { tools?: unknown } }).data;
+        if (Array.isArray(data?.tools))
+          state.snapshot = data.tools as string[];
+      }
+
+      if (state.mode !== null && state.snapshot !== undefined) break;
     }
-    return null;
+
+    return state;
+  }
+
+  function pushTools(mode: PlanMode, snapshot?: string[]): string[] {
+    const tools = resolveToolsForMode(mode, snapshot);
+    pi.setActiveTools(tools);
+    appliedMode = mode;
+    return tools;
+  }
+
+  /** Branch leaves we already wrote a snapshot for, to avoid entry spam on repeated jumps. */
+  const snapshottedLeaves = new Set<string | null>();
+
+  /** Re-sync mode and tools from the active branch (session load and /tree jumps). */
+  function syncFromBranch(ctx: ExtensionContext): void {
+    const { mode, snapshot } = readBranchState(ctx);
+    planMode = mode ?? "off";
+    // No notice for the mode we land on: the branch context already carries it,
+    // and the status bar shows the current mode.
+    lastMessagedMode = mode;
+
+    const tools = pushTools(planMode, snapshot);
+    const leafId = ctx.sessionManager.getLeafId();
+    if (planMode !== "off" && snapshot === undefined && !snapshottedLeaves.has(leafId)) {
+      snapshottedLeaves.add(leafId);
+      pi.appendEntry(PLAN_TOOLS_ENTRY, { tools: lastUnfilteredTools ?? tools });
+    }
+
+    updateStatus(ctx);
   }
 
   function updateStatus(ctx: ExtensionContext): void {
@@ -146,9 +214,13 @@ export default function planModeExtension(pi: ExtensionAPI): void {
   }
 
   function applyPlanMode(mode: PlanMode, ctx: ExtensionContext): void {
+    if (mode !== "off") {
+      lastUnfilteredTools = captureUnfilteredTools();
+      pi.appendEntry(PLAN_TOOLS_ENTRY, { tools: lastUnfilteredTools });
+    }
+
     planMode = mode;
-    const tools = getActiveToolsForMode(mode);
-    pi.setActiveTools(tools);
+    const tools = pushTools(mode);
 
     if (mode === "off") {
       ctx.ui.notify(
@@ -221,20 +293,28 @@ export default function planModeExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    lastMessagedMode = getLastMessagedModeFromSession(ctx);
-    planMode = lastMessagedMode ?? "off";
+    // Fresh runtime per session, so the live list is unfiltered here.
+    lastUnfilteredTools = pi.getActiveTools();
+    appliedMode = null;
+    syncFromBranch(ctx);
 
-    if (pi.getFlag("plan") === true) planMode = "plan";
-    if (pi.getFlag("plan-strict") === true) planMode = "plan-strict";
+    let forced = false;
+    if (pi.getFlag("plan") === true) forced = planMode !== "plan";
+    if (pi.getFlag("plan-strict") === true) forced = planMode !== "plan-strict";
 
-    pi.setActiveTools(getActiveToolsForMode(planMode));
-    updateStatus(ctx);
+    if (forced) {
+      planMode =
+        pi.getFlag("plan-strict") === true ? "plan-strict" : "plan";
+      // Startup flag, not a branch state: announce it on the first turn.
+      lastMessagedMode = null;
+      pushTools(planMode);
+      updateStatus(ctx);
+    }
   });
 
-  pi.on("session_before_switch", async (_event, ctx) => {
-    lastMessagedMode = getLastMessagedModeFromSession(ctx);
-    planMode = lastMessagedMode ?? "off";
-    pi.setActiveTools(getActiveToolsForMode(planMode));
-    updateStatus(ctx);
+  // /tree does not replace the runtime, so module state survives the jump and
+  // has to be rebuilt from the branch we land on.
+  pi.on("session_tree", async (_event, ctx) => {
+    syncFromBranch(ctx);
   });
 }

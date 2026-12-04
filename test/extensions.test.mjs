@@ -8,9 +8,16 @@ function createHarness(initialTools = []) {
   const hooks = new Map();
   const commands = new Map();
   const updates = [];
+  const appended = [];
   let tools = initialTools;
+  let branch = [];
+  const sessionManager = {
+    getBranch: () => branch,
+    getLeafId: () => branch.at(-1)?.id ?? null,
+  };
   return {
-    hooks, commands, updates,
+    hooks, commands, updates, appended, sessionManager,
+    setBranch: (next) => { branch = next; },
     pi: {
       on: (name, handler) => hooks.set(name, handler),
       registerCommand: (name, { handler }) => commands.set(name, handler),
@@ -18,14 +25,26 @@ function createHarness(initialTools = []) {
       registerShortcut() {},
       getActiveTools: () => tools,
       setActiveTools: (names) => { tools = names; },
+      appendEntry: (customType, data) => { appended.push({ type: 'custom', customType, data }); },
+      getFlag: () => false,
       events: { emit: (name, data) => { if (name === 'powerbar:update') updates.push(data); } },
     },
     ctx: {
       hasUI: true,
+      sessionManager,
       ui: { setStatus() {}, notify() {}, theme: { fg: (_color, text) => text } },
     },
   };
 }
+
+const planEnter = (strict = false) => ({
+  type: 'custom_message',
+  customType: strict ? 'plan-strict-mode-enter' : 'plan-mode-enter',
+});
+const planExit = () => ({ type: 'custom_message', customType: 'plan-mode-exit' });
+const planSnapshot = (tools) => ({ type: 'custom', customType: 'plan-tools', data: { tools } });
+
+const TOOLS = ['read', 'bash', 'edit', 'write', 'custom'];
 
 test('shows jj change and bookmark, then falls back to the Git branch', async () => {
   const { pi, ctx, hooks, updates } = createHarness();
@@ -57,11 +76,14 @@ test('updates and resets the context usage segment', async () => {
   assert.deepEqual(updates.at(-1), { id: 'context-usage-extra', text: undefined });
 });
 
-test('both plan commands filter tools and restore the previous list', async () => {
+async function loadPlanMode() {
   const jiti = createJiti(import.meta.url);
-  const planMode = await jiti.import('../packages/pi-plan-custom/index.ts', { default: true });
-  const initialTools = ['read', 'bash', 'edit', 'write', 'custom'];
-  const { pi, ctx, commands } = createHarness(initialTools);
+  return jiti.import('../packages/pi-plan-custom/index.ts', { default: true });
+}
+
+test('both plan commands filter tools and restore the previous list', async () => {
+  const planMode = await loadPlanMode();
+  const { pi, ctx, commands } = createHarness(TOOLS);
   planMode(pi);
   for (const [command, expected] of [
     ['plan', ['read', 'bash', 'custom']],
@@ -70,6 +92,112 @@ test('both plan commands filter tools and restore the previous list', async () =
     await commands.get(command)('', ctx);
     assert.deepEqual(pi.getActiveTools(), expected);
     await commands.get(command)('', ctx);
-    assert.deepEqual(pi.getActiveTools(), initialTools);
+    assert.deepEqual(pi.getActiveTools(), TOOLS);
   }
+});
+
+test('entering plan snapshots the unfiltered tools into the session', async () => {
+  const planMode = await loadPlanMode();
+  const { pi, ctx, commands, appended } = createHarness(TOOLS);
+  planMode(pi);
+  await commands.get('plan')('', ctx);
+  assert.deepEqual(appended, [{ type: 'custom', customType: 'plan-tools', data: { tools: TOOLS } }]);
+});
+
+test('/tree jump from a plan branch to an off branch restores write and edit', async () => {
+  const planMode = await loadPlanMode();
+  const planBranch = [planSnapshot(TOOLS), planEnter()];
+  const offBranch = [planSnapshot(TOOLS), planEnter(), planExit()];
+
+  const h = createHarness(TOOLS);
+  planMode(h.pi);
+  h.setBranch(planBranch);
+  await h.hooks.get('session_start')({}, h.ctx);
+
+  // Land on the plan branch: write/edit are gone.
+  h.setBranch(planBranch);
+  await h.hooks.get('session_tree')({}, h.ctx);
+  assert.deepEqual(h.pi.getActiveTools(), ['read', 'bash', 'custom']);
+
+  // Land on the off branch: full access comes back, not the filtered list.
+  h.setBranch(offBranch);
+  await h.hooks.get('session_tree')({}, h.ctx);
+  assert.deepEqual(h.pi.getActiveTools(), TOOLS);
+});
+
+test('/tree jump from an off branch into a plan branch filters tools', async () => {
+  const planMode = await loadPlanMode();
+  const planBranch = [planEnter()];
+
+  const h = createHarness(TOOLS);
+  planMode(h.pi);
+  h.setBranch([]);
+  await h.hooks.get('session_start')({}, h.ctx);
+  assert.deepEqual(h.pi.getActiveTools(), TOOLS);
+
+  h.setBranch(planBranch);
+  await h.hooks.get('session_tree')({}, h.ctx);
+  assert.deepEqual(h.pi.getActiveTools(), ['read', 'bash', 'custom']);
+  assert.equal(h.updates.at(-1).text, 'plan');
+
+  h.setBranch([]);
+  await h.hooks.get('session_tree')({}, h.ctx);
+  assert.deepEqual(h.pi.getActiveTools(), TOOLS);
+  assert.equal(h.updates.at(-1).text, undefined);
+});
+
+test('mode messages on a sibling branch do not leak into the active branch', async () => {
+  const planMode = await loadPlanMode();
+  const h = createHarness(TOOLS);
+  h.pi.getEntries = () => [planEnter()];
+  planMode(h.pi);
+  h.setBranch([]);
+  await h.hooks.get('session_start')({}, h.ctx);
+
+  assert.deepEqual(h.pi.getActiveTools(), TOOLS);
+  assert.equal(h.updates.at(-1).text, undefined);
+});
+
+test('restore falls back to the remembered list, never the filtered one', async () => {
+  const planMode = await loadPlanMode();
+  const h = createHarness(TOOLS);
+  planMode(h.pi);
+  h.setBranch([planEnter()]);
+  await h.hooks.get('session_start')({}, h.ctx);
+  assert.deepEqual(h.pi.getActiveTools(), ['read', 'bash', 'custom']);
+
+  // Landing on an off branch whose entries carry no snapshot at all.
+  h.setBranch([planEnter(), planExit()]);
+  await h.hooks.get('session_tree')({}, h.ctx);
+  assert.deepEqual(h.pi.getActiveTools(), TOOLS);
+});
+
+test('repeated jumps onto the same snapshot-less plan branch append one entry', async () => {
+  const planMode = await loadPlanMode();
+  const planBranch = [{ id: 'p1', ...planEnter() }];
+  const h = createHarness(TOOLS);
+  planMode(h.pi);
+  h.setBranch([]);
+  await h.hooks.get('session_start')({}, h.ctx);
+
+  h.setBranch(planBranch);
+  for (let i = 0; i < 3; i++) await h.hooks.get('session_tree')({}, h.ctx);
+  assert.equal(h.appended.length, 1);
+  assert.deepEqual(h.pi.getActiveTools(), ['read', 'bash', 'custom']);
+});
+
+test('a jumped-to branch does not get a duplicate mode message', async () => {
+  const planMode = await loadPlanMode();
+  const h = createHarness(TOOLS);
+  planMode(h.pi);
+  h.setBranch([]);
+  await h.hooks.get('session_start')({}, h.ctx);
+
+  h.setBranch([planEnter()]);
+  await h.hooks.get('session_tree')({}, h.ctx);
+  assert.equal(await h.hooks.get('before_agent_start')({}, h.ctx), undefined);
+
+  h.setBranch([planEnter(), planExit()]);
+  await h.hooks.get('session_tree')({}, h.ctx);
+  assert.equal(await h.hooks.get('before_agent_start')({}, h.ctx), undefined);
 });
