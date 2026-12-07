@@ -1,0 +1,25 @@
+// manual, network: real grace vLLM endpoint
+import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
+import { createJiti } from 'jiti';
+const ENTRY = new URL('../packages/pi-session-rename/index.ts', import.meta.url);
+const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sr-live-'));
+fs.mkdirSync(path.join(agentDir, 'extensions'), { recursive: true });
+fs.writeFileSync(path.join(agentDir, 'extensions', 'session-rename.json'), JSON.stringify({
+  titleModels: [{ provider: 'grace' }, { provider: 'copilot', id: 'gpt-5-mini', thinking: 'low' }],
+  providerModelOrder: { grace: [{ id: 'Qwen/*', thinking: 'medium' }, { id: '*', thinking: 'off' }] },
+  timeoutSeconds: 25, discoveryTimeoutSeconds: 5,
+}, null, 2));
+process.env.PI_CODING_AGENT_DIR = agentDir;
+const mod = await createJiti(import.meta.url, { moduleCache: false }).import(ENTRY.href);
+const calls = []; const hooks = new Map(); const notes = []; let name; let cmd;
+const pi = { on: (n, h) => hooks.set(n, h), registerCommand: (n, o) => { cmd = o.handler; }, getSessionName: () => name, setSessionName: (v) => { name = v; }, appendEntry: () => {} };
+const ctx = { mode: 'tui', sessionManager: { getHeader: () => undefined, getBranch: () => [], getSessionFile: () => undefined }, ui: { notify: (m, t) => notes.push(`${t}: ${m}`) },
+  modelRegistry: { getAll: () => [], find: () => undefined, hasConfiguredAuth: () => true, refresh: async () => ({}), getRegisteredProviderConfig: (p) => p === 'grace' ? { baseUrl: 'http://172.16.0.23:8000/v1' } : undefined,
+    streamSimple: (model, c, o) => { calls.push(model.id); return { result: async () => ({ stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ isNewTopic: true, title: 'copilot fallback title' }) }] }) }; } } };
+mod.default(pi);
+await hooks.get('session_start')({}, ctx);
+await hooks.get('input')({ text: 'refactor the vllm model fetcher so it caches discovered models per provider' }, ctx);
+for (let i = 0; i < 600 && name === undefined; i++) await new Promise(r => setTimeout(r, 20));
+console.log({ name, registryCalls: calls, notes });
+await cmd('models', ctx);
+fs.rmSync(agentDir, { recursive: true, force: true });

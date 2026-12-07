@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/ADIX7/pi-adix-plugins/main/packages/pi-session-rename/schemas/session-rename.schema.json",
+  "title": "pi-session-rename config",
+  "description": "<agent-dir>/extensions/session-rename.json, read on each title request. There is no implicit model: without one, the first prompt becomes the title.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Editor JSON Schema reference; not a runtime setting."
+    },
+    "titleModels": {
+      "type": "array",
+      "description": "Ordered try-list. Each entry makes at most one request; a failed reply (error, timeout, cut off, not title JSON) moves to the next entry.",
+      "items": { "$ref": "#/$defs/modelEntry" },
+      "default": []
+    },
+    "providerModelOrder": {
+      "description": "Per-provider ranking used to pick a model out of what that provider reports at that moment. Rules are tried in order; the first whose id matches a served model wins. Matching is exact, then a trailing-* prefix, then \"*\" for any model.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/preference" }
+      },
+      "default": {}
+    },
+    "model": {
+      "$ref": "#/$defs/modelEntry",
+      "description": "Legacy first title model, read only when titleModels is not an array.",
+      "deprecated": true
+    },
+    "fallbackModels": {
+      "type": "array",
+      "description": "Legacy further title models, read only when titleModels is not an array.",
+      "items": { "$ref": "#/$defs/modelEntry" },
+      "default": [],
+      "deprecated": true
+    },
+    "fallbacks": {
+      "type": "array",
+      "description": "Legacy name for fallbackModels, read only when neither titleModels nor fallbackModels is an array.",
+      "items": { "$ref": "#/$defs/modelEntry" },
+      "default": [],
+      "deprecated": true
+    },
+    "providerModels": {
+      "description": "Legacy flat form of providerModelOrder: [{ \"provider\", \"id\", \"thinking\"? }].",
+      "deprecated": true,
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "allOf": [
+              { "$ref": "#/$defs/preference" },
+              { "required": ["provider"] }
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/preference" }
+          }
+        }
+      ]
+    },
+    "trigger": {
+      "enum": ["first", "latest"],
+      "description": "first: title once from the first prompt. latest: check every prompt and retitle when the topic changes (one request per prompt).",
+      "default": "first"
+    },
+    "timeoutSeconds": {
+      "type": "number",
+      "minimum": 1,
+      "description": "Seconds one model may take before the next entry is tried.",
+      "default": 60
+    },
+    "modelDiscoveryTtlSeconds": {
+      "type": "number",
+      "minimum": 1,
+      "description": "How long a provider's reported model list is reused before the provider is asked again. A model that turns out to be gone refreshes the list immediately.",
+      "default": 300
+    },
+    "discoveryTimeoutSeconds": {
+      "type": "number",
+      "minimum": 1,
+      "description": "Seconds a provider may take to report its models (registry refresh or GET {baseUrl}/models) before the entry is skipped.",
+      "default": 5
+    },
+    "thinking": {
+      "$ref": "#/$defs/thinking",
+      "description": "Legacy default thinking level for concrete entries that set none.",
+      "default": "low",
+      "deprecated": true
+    }
+  },
+  "$defs": {
+    "thinking": {
+      "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    },
+    "preference": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Model id, a trailing-* prefix, or \"*\" to match any model the provider reports."
+        },
+        "thinking": {
+          "$ref": "#/$defs/thinking",
+          "description": "Reasoning level for a model matched by this rule. Entries and rules that set none use off when nothing matched, else low. Sent as reasoning_effort on direct baseUrl calls, capped at high."
+        }
+      }
+    },
+    "modelEntry": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": ["provider"],
+          "properties": {
+            "provider": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Provider name; also the auth.json entry used for baseUrl entries. Without an id, the model is discovered from this provider at use time and ranked by providerModelOrder."
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Model id. Omit (or use \"*\") to select from the models the provider reports right now."
+            },
+            "thinking": {
+              "$ref": "#/$defs/thinking",
+              "description": "Reasoning level, used when the matching providerModelOrder rule sets none. Defaults to the top-level thinking, else low."
+            },
+            "baseUrl": {
+              "type": "string",
+              "description": "Call this OpenAI Chat Completions base URL directly with the provider's auth.json key (key, else access; none means keyless), and take the model list from GET {baseUrl}/models. Without it, Pi's model registry is asked first, falling back to the registered provider's baseUrl."
+            }
+          }
+        },
+        {
+          "type": "string",
+          "pattern": "^(provider:)?[^/]+$|^[^/]+/.+$",
+          "description": "\"grace\" (or \"provider:grace\") is a provider whose models are discovered live; \"provider/model-id\" names one concrete model."
+        }
+      ]
+    }
+  }
+}

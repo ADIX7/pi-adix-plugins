@@ -1,0 +1,46 @@
+{
+  "name": "@adix7/pi-session-rename",
+  "version": "0.1.0",
+  "description": "Generate Pi session titles from the first prompt, choosing the model from what each configured provider reports at that moment.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension"
+  ],
+  "files": [
+    "index.ts",
+    "schemas",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "NOTICE.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "dependencies": {
+    "@saifymatteo/pi-kit": "^0.1.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ADIX7/pi-adix-plugins.git",
+    "directory": "packages/pi-session-rename"
+  },
+  "homepage": "https://github.com/ADIX7/pi-adix-plugins/tree/main/packages/pi-session-rename#readme",
+  "bugs": {
+    "url": "https://github.com/ADIX7/pi-adix-plugins/issues"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
