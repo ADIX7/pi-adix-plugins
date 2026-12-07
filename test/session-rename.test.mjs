@@ -21,7 +21,7 @@ const assistant = (text, extra = []) => ({
 // The extension resolves its config path from PI_CODING_AGENT_DIR at import time, so every test gets a
 // temp agent dir, its own config file, and a fresh jiti instance. No network, no writes outside tmp.
 async function load(config, options = {}) {
-  const { models = [], auth = true, configs = {}, refresh, stream, fetchStub, branch = [user(PROMPT), assistant(REPLY)] } = options;
+  const { models = [], auth = true, configs = {}, refresh, stream, fetchStub, mode = 'tui', branch = [user(PROMPT), assistant(REPLY)] } = options;
   const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'session-rename-'));
   fs.mkdirSync(path.join(agentDir, 'extensions'), { recursive: true });
   fs.writeFileSync(path.join(agentDir, 'extensions', 'session-rename.json'), JSON.stringify(config, null, 2));
@@ -33,6 +33,7 @@ async function load(config, options = {}) {
   const hooks = new Map();
   const commands = new Map();
   const notifications = [];
+  const statuses = [];
   let sessionName;
   let history = branch;
   const pi = {
@@ -43,9 +44,12 @@ async function load(config, options = {}) {
     appendEntry: () => {},
   };
   const ctx = {
-    mode: 'tui',
+    mode,
     sessionManager: { getHeader: () => undefined, getBranch: () => history, getSessionFile: () => undefined },
-    ui: { notify: (message, type) => notifications.push({ message, type }) },
+    ui: {
+      notify: (message, type) => notifications.push({ message, type }),
+      setStatus: (key, text) => statuses.push({ key, text }),
+    },
     modelRegistry: {
       getAll: served,
       find: (provider, id) => served().find((model) => model.provider === provider && model.id === id),
@@ -84,6 +88,7 @@ async function load(config, options = {}) {
     ctx,
     calls,
     notifications,
+    statuses,
     get sessionName() { return sessionName; },
     setBranch: (next) => { history = next; },
     rename: async (args) => { await commands.get('session-rename')(args, ctx); return { sessionName, notifications, calls }; },
@@ -391,6 +396,67 @@ test('trigger first pairs the first message with its reply', async () => {
   const sent = run.calls.stream[0].context.messages[0].content[0].text;
   assert.match(sent, /User message:\noldest question/);
   assert.match(sent, /Assistant reply:\noldest answer/);
+  run.close();
+});
+
+test('a title request spins in the footer and clears when the reply lands', async () => {
+  const run = await load({ titleModels: ['grace'] }, {
+    models: models([{ provider: 'grace', id: 'Qwen/one' }]),
+    stream: async () => { await new Promise((r) => setTimeout(r, 300)); return ok(); },
+  });
+  assert.ok(run.statuses.some((s) => s.key === 'session-rename' && /title · grace\/Qwen\/one/.test(s.text ?? '')),
+    'the footer shows which model is being asked');
+  assert.ok(run.statuses.filter((s) => s.text !== undefined).length > 1, 'the frame animates while it waits');
+  assert.equal(run.statuses.at(-1).text, undefined, 'the status is cleared afterwards');
+  run.close();
+});
+
+test('the footer stays clear when no request is made', async () => {
+  const run = await load({ titleModels: ['grace'] }, {
+    models: models([{ provider: 'grace', id: 'Qwen/one' }]),
+  });
+  await run.rename('now');
+  assert.equal(run.statuses.at(-1).text, undefined);
+  run.close();
+});
+
+test('a superseded request leaves the spinner of the request that replaced it', async () => {
+  let asked = 0;
+  const hold = [];
+  const run = await load({ titleModels: ['grace'] }, {
+    models: models([{ provider: 'grace', id: 'Qwen/one' }]),
+    // The request that titled the session answers at once; every later one waits to be released.
+    stream: async () => {
+      asked += 1;
+      if (asked === 1) return ok();
+      await new Promise((resolve) => hold.push(resolve));
+      return ok();
+    },
+  });
+  run.statuses.length = 0;
+  const first = run.rename('now');
+  await new Promise((r) => setTimeout(r, 20));
+  const second = run.rename('now');   // supersedes the first, and takes the footer line
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(run.calls.stream.length, 3, 'both requests are in flight, plus the one from the turn');
+  hold[0]();
+  await first;
+  assert.notEqual(run.statuses.at(-1).text, undefined, 'the newer request keeps spinning');
+  hold[1]();
+  await second;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(run.statuses.at(-1).text, undefined, 'the request that owned the line last clears it');
+  run.close();
+});
+
+test('an extension host without setStatus still titles', async () => {
+  const run = await load({ titleModels: ['grace'] }, {
+    models: models([{ provider: 'grace', id: 'Qwen/one' }]),
+    mode: 'print',
+  });
+  // Outside the TUI the extension leaves the session alone entirely, spinner included.
+  assert.deepEqual(run.statuses, []);
+  assert.equal(run.sessionName, undefined);
   run.close();
 });
 

@@ -41,6 +41,15 @@ With `trigger: "first"` (default), the first reply is the only automatic request
 manual name stops further requests. With `trigger: "latest"`, every reply asks the model whether the topic
 changed and retitles if so (one request per turn); a manual name still stops it.
 
+While a request is in flight the footer shows it spinning, with the model being asked:
+
+```
+⠹ title · grace/nvidia/Qwen3.8-Flash-Next-FP4-Local
+```
+
+It clears when the title lands, when every entry has failed (the warning then says why), or when the
+request is superseded by a newer one.
+
 ## Settings and storage
 
 Reads `<agent-dir>/extensions/session-rename.json` on each request, where `<agent-dir>` is

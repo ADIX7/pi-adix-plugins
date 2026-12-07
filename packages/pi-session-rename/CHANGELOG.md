@@ -13,6 +13,9 @@ Initial ADIX7 release, forked from `@saifymatteo/pi-session-rename` 0.4.0 (AGPL-
 - Manual retitle sources: `/session-rename now` (latest agent response, falling back to that reply),
   `/session-rename last` (last user prompt) and `/session-rename first` (first user message).
 - A long reply is clipped to its head and its tail rather than its first 4,000 characters.
+- The footer spins `⠹ title · <provider>/<model>` while a title request is in flight — an idle
+  session has no working indicator, so the request used to look like nothing was happening — and clears
+  when the title lands, when the chain fails, or when a newer request takes the line over.
 - `titleModels` replaces `model`/`fallbackModels` and accepts a **bare provider** (`"grace"`,
   `{ "provider": "grace" }`, `"grace:*"`): the extension asks that provider which models it serves at
   that moment and selects one, instead of requiring a model id in the config.
