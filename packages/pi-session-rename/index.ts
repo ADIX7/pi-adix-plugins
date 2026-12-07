@@ -635,21 +635,22 @@ function capText(text: string): string {
 }
 
 // An idle session shows no working indicator, so a title request would look like nothing was happening.
-// Frames go to the footer status line. Only the request that still owns the line may clear it, so a
-// superseded request never wipes the spinner of the one that replaced it.
+// The frame is a widget above the editor rather than a footer status: a footer replacement (powerbar)
+// hides setStatus() text, and a widget shows either way. Only the request that still owns the line may
+// clear it, so a superseded request never wipes the spinner of the one that replaced it.
 let statusOwner = 0;
 function startSpinner(ctx: ExtensionContext, text: () => string): () => void {
   const ui = ctx?.ui;
-  if (!ui?.setStatus) return () => {};
+  if (!ui?.setWidget || ctx?.hasUI === false) return () => {};
   const owner = ++statusOwner;
   let frame = 0;
-  const paint = () => ui.setStatus(STATUS_KEY, `${SPINNER[frame++ % SPINNER.length]} ${capText(text()).slice(0, 60)}`);
+  const paint = () => ui.setWidget(STATUS_KEY, [`${SPINNER[frame++ % SPINNER.length]} ${capText(text()).slice(0, 60)}`]);
   paint();
   const timer = setInterval(paint, SPINNER_MS);
   timer.unref?.();
   return () => {
     clearInterval(timer);
-    if (statusOwner === owner) ui.setStatus(STATUS_KEY, undefined);
+    if (statusOwner === owner) ui.setWidget(STATUS_KEY, undefined);
   };
 }
 

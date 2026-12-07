@@ -46,9 +46,10 @@ async function load(config, options = {}) {
   const ctx = {
     mode,
     sessionManager: { getHeader: () => undefined, getBranch: () => history, getSessionFile: () => undefined },
+    hasUI: mode === 'tui',
     ui: {
       notify: (message, type) => notifications.push({ message, type }),
-      setStatus: (key, text) => statuses.push({ key, text }),
+      setWidget: (key, lines) => statuses.push({ key, text: lines?.[0] }),
     },
     modelRegistry: {
       getAll: served,
@@ -399,19 +400,19 @@ test('trigger first pairs the first message with its reply', async () => {
   run.close();
 });
 
-test('a title request spins in the footer and clears when the reply lands', async () => {
+test('a title request spins above the editor and clears when the reply lands', async () => {
   const run = await load({ titleModels: ['grace'] }, {
     models: models([{ provider: 'grace', id: 'Qwen/one' }]),
     stream: async () => { await new Promise((r) => setTimeout(r, 300)); return ok(); },
   });
   assert.ok(run.statuses.some((s) => s.key === 'session-rename' && /title · grace\/Qwen\/one/.test(s.text ?? '')),
-    'the footer shows which model is being asked');
+    'the widget shows which model is being asked');
   assert.ok(run.statuses.filter((s) => s.text !== undefined).length > 1, 'the frame animates while it waits');
   assert.equal(run.statuses.at(-1).text, undefined, 'the status is cleared afterwards');
   run.close();
 });
 
-test('the footer stays clear when no request is made', async () => {
+test('no request means no spinner', async () => {
   const run = await load({ titleModels: ['grace'] }, {
     models: models([{ provider: 'grace', id: 'Qwen/one' }]),
   });
@@ -449,7 +450,7 @@ test('a superseded request leaves the spinner of the request that replaced it', 
   run.close();
 });
 
-test('an extension host without setStatus still titles', async () => {
+test('an extension host without setWidget still titles', async () => {
   const run = await load({ titleModels: ['grace'] }, {
     models: models([{ provider: 'grace', id: 'Qwen/one' }]),
     mode: 'print',

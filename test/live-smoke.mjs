@@ -21,7 +21,7 @@ const branch = [
 
 const calls = []; const hooks = new Map(); const notes = []; const statuses = []; let name; let cmd;
 const pi = { on: (n, h) => hooks.set(n, h), registerCommand: (n, o) => { cmd = o.handler; }, getSessionName: () => name, setSessionName: (v) => { name = v; }, appendEntry: () => {} };
-const ctx = { mode: 'tui', sessionManager: { getHeader: () => undefined, getBranch: () => branch, getSessionFile: () => undefined }, ui: { notify: (m, t) => notes.push(`${t}: ${m}`), setStatus: (k, v) => statuses.push(`${k}=${v}`) },
+const ctx = { mode: 'tui', hasUI: true, sessionManager: { getHeader: () => undefined, getBranch: () => branch, getSessionFile: () => undefined }, ui: { notify: (m, t) => notes.push(`${t}: ${m}`), setWidget: (k, lines) => statuses.push(`${k}=${lines?.[0]}`) },
   modelRegistry: { getAll: () => [], find: () => undefined, hasConfiguredAuth: () => true, refresh: async () => ({}), getRegisteredProviderConfig: (p) => p === 'grace' ? { baseUrl: 'http://172.16.0.23:8000/v1' } : undefined,
     streamSimple: (model, c, o) => { calls.push(model.id); return { result: async () => ({ stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ isNewTopic: true, title: 'copilot fallback title' }) }] }) }; } } };
 mod.default(pi);
