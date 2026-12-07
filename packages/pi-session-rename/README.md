@@ -19,19 +19,27 @@ commands and hooks run twice.
 
 ## Commands and shortcuts
 
-Submit a real prompt (including `/skill:name args`) in a main TUI session to trigger generation.
+Titles are generated after the agent answers, so a request always sees the user message and the reply
+together — a terse prompt titles far better with its answer next to it. A typed prompt only labels the tab
+meanwhile; no request is made until the reply lands.
 
-- `/session-rename now`: title the session from the latest prompt. Replaces a manual name and gives
-  naming back to the extension.
+- `/session-rename now`: title the session from the **latest agent response**. If every model fails, that
+  reply becomes the title.
+- `/session-rename last`: title the session from the **last user prompt**.
+- `/session-rename first`: title the session from the **first user message** — useful to recover the
+  original topic after the conversation drifted.
+
+Each of the three replaces a manual name and gives naming back to the extension.
+
 - `/session-rename models`: re-run discovery for every configured entry and print, per entry, the
   chosen model, how it was discovered (`registry` or `http`), the matched rule, and the full list the
   provider reported. Also shows why an entry was skipped.
 - `/session-rename settings`: edit `trigger`, `timeoutSeconds`, `modelDiscoveryTtlSeconds` and
   `discoveryTimeoutSeconds` in the global file.
 
-With `trigger: "first"` (default), an existing title or a manual name stops further requests. With
-`trigger: "latest"`, every prompt asks the model whether the topic changed and retitles if so (one
-request per prompt); a manual name still stops it.
+With `trigger: "first"` (default), the first reply is the only automatic request; an existing title or a
+manual name stops further requests. With `trigger: "latest"`, every reply asks the model whether the topic
+changed and retitles if so (one request per turn); a manual name still stops it.
 
 ## Settings and storage
 
@@ -103,14 +111,14 @@ of being dropped.
 Selection is then `selectModel(served, providerModelOrder[provider])`: the first rule that matches any
 reported model wins (exact, then `prefix*`, then `*`) and may set `thinking`. **If no rule matches, the
 provider's first reported model is used and one warning lists what it reported**, so a checkpoint rename
-surfaces in the UI instead of silently titling from the prompt. Discovery failures never guess: the
+surfaces in the UI instead of silently titling from the source text. Discovery failures never guess: the
 entry is skipped, the reason is reported once per session (and by `/session-rename models`), and the
 next entry is asked. If the chosen model turns out to be gone (model-not-found), the cache is dropped,
 the provider is asked again, and the next untried model is selected. Any other failure moves on to the
 next `titleModels` entry.
 
-When every entry fails, one warning appears and, if the session has no title yet, the prompt itself
-becomes the title.
+When every entry fails, one warning appears and, if the session has no title yet, the source text itself
+becomes the title: the reply for `/session-rename now`, the message otherwise.
 
 ### Legacy keys
 
@@ -119,12 +127,14 @@ becomes the title.
 
 ## Privacy and operations
 
-Sends up to 4,000 prompt characters and the current generated title to the configured provider using Pi
-credentials, plus `GET {baseUrl}/models` for discovery; never assistant/tool output. Each model request
-has a `timeoutSeconds` deadline (default 60) and may incur cost. Writes session name/ownership entries,
-watches the session file, and may invoke the external `herdr` executable to rename/restore tabs.
-Recovery state (`~/.pi/herdr-tab-state.json`) contains original tab labels; the path is fixed even with
-a custom agent directory, so unset `HERDR_ENV`/`HERDR_TAB_ID` when testing.
+Sends the source text to the configured provider using Pi credentials, plus `GET {baseUrl}/models` for
+discovery: up to 1,500 characters of the user message and 2,500 of the assistant reply (a clipped reply
+keeps its head and its tail), or up to 4,000 of the reply alone for `/session-rename now`, together with
+the current generated title. Thinking blocks and tool output are never sent. Each model request has a
+`timeoutSeconds` deadline (default 60) and may incur cost. Writes session name/ownership entries, watches
+the session file, and may invoke the external `herdr` executable to rename/restore tabs. Recovery state
+(`~/.pi/herdr-tab-state.json`) contains original tab labels; the path is fixed even with a custom agent
+directory, so unset `HERDR_ENV`/`HERDR_TAB_ID` when testing.
 
 ## Compatibility
 

@@ -4,6 +4,15 @@
 
 Initial ADIX7 release, forked from `@saifymatteo/pi-session-rename` 0.4.0 (AGPL-3.0-only).
 
+- Titles are generated from the conversation, not just a prompt: every request sees the user message and
+  the assistant reply to it, so a terse "does this work?" titles meaningfully. Thinking blocks and tool
+  output are never sent.
+- The automatic request waits for the reply (`agent_end`) instead of firing at submit; a typed prompt only
+  labels the tab meanwhile. `trigger: "first"` titles once after the first reply, `trigger: "latest"` asks
+  after every reply.
+- Manual retitle sources: `/session-rename now` (latest agent response, falling back to that reply),
+  `/session-rename last` (last user prompt) and `/session-rename first` (first user message).
+- A long reply is clipped to its head and its tail rather than its first 4,000 characters.
 - `titleModels` replaces `model`/`fallbackModels` and accepts a **bare provider** (`"grace"`,
   `{ "provider": "grace" }`, `"grace:*"`): the extension asks that provider which models it serves at
   that moment and selects one, instead of requiring a model id in the config.
@@ -22,6 +31,6 @@ Initial ADIX7 release, forked from `@saifymatteo/pi-session-rename` 0.4.0 (AGPL-
 - `off` gets a 1,024 token budget (upstream used 128) and a reply cut off mid-JSON still donates its
   title, so always-thinking checkpoints (Qwen3-style) that reason about a one-line title can finish.
 - `/session-rename settings` gained `modelDiscoveryTtlSeconds` and `discoveryTimeoutSeconds`.
-- Upstream behaviour kept: `trigger`, `timeoutSeconds`, per-entry fall-through, prompt-as-title
+- Upstream behaviour kept: `trigger`, `timeoutSeconds`, per-entry fall-through, source-as-title
   fallback, manual-name precedence, fork prefixes, Herdr tab mirroring, and the legacy
   `model`/`fallbackModels`/`fallbacks`/`provider/model-id`/`providerModels`/top-level `thinking` shapes.

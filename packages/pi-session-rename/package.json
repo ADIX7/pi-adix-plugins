@@ -1,7 +1,7 @@
 {
   "name": "@adix7/pi-session-rename",
   "version": "0.1.0",
-  "description": "Generate Pi session titles from the first prompt, choosing the model from what each configured provider reports at that moment.",
+  "description": "Generate Pi session titles from the conversation, choosing the model from what each configured provider reports at that moment.",
   "license": "AGPL-3.0-only",
   "type": "module",
   "keywords": [

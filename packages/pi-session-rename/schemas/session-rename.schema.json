@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/ADIX7/pi-adix-plugins/main/packages/pi-session-rename/schemas/session-rename.schema.json",
   "title": "pi-session-rename config",
-  "description": "<agent-dir>/extensions/session-rename.json, read on each title request. There is no implicit model: without one, the first prompt becomes the title.",
+  "description": "<agent-dir>/extensions/session-rename.json, read on each title request. There is no implicit model: without one, the source text becomes the title.",
   "type": "object",
   "properties": {
     "$schema": {
@@ -67,7 +67,7 @@
     },
     "trigger": {
       "enum": ["first", "latest"],
-      "description": "first: title once from the first prompt. latest: check every prompt and retitle when the topic changes (one request per prompt).",
+      "description": "first: title once, after the first agent reply, from that message and reply. latest: ask after every reply and retitle when the topic changes (one request per turn). A manual name stops both.",
       "default": "first"
     },
     "timeoutSeconds": {
