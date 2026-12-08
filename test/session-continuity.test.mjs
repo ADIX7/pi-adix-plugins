@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import createExtension, { latestContinuity, segmentFor } from '../packages/pi-session-continuity/index.ts';
 
+// Each harness is one extension instance, and every instance installs an exit hook;
+// the per-process listener cap is a leak warning meant for long-lived code.
+process.setMaxListeners(0);
+
 function createHarness({ mode = 'tui', entries = [] } = {}) {
   const hooks = new Map();
   const commands = new Map();
@@ -25,7 +29,10 @@ function createHarness({ mode = 'tui', entries = [] } = {}) {
     },
     ctx: {
       mode,
-      sessionManager: { getEntries: () => entries },
+      sessionManager: {
+        getEntries: () => entries,
+        getSessionFile: () => '/home/adam/.pi/agent/sessions/--repo--/session.jsonl',
+      },
       ui: { notify: (message) => notifications.push(message) },
     },
     hooks,
@@ -103,6 +110,38 @@ test('a reload rebuilds state without rewriting it', async () => {
 
   assert.deepEqual(appended, []);
   assert.equal(updates.at(-1).text, '⏳ TBC');
+});
+
+test('a session started before the extension is adopted on /reload', async () => {
+  const { pi, ctx, hooks, appended } = createHarness({ entries: [] });
+  createExtension(pi);
+  await hooks.get('session_start')({ reason: 'reload' }, ctx);
+
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].data.reason, 'reload');
+  assert.equal(appended[0].data.status, 'in_progress');
+});
+
+test('a command adopts an untracked session instead of dropping the marker', async () => {
+  const { pi, ctx, appended, commands: registered } = createHarness();
+  createExtension(pi);
+  await registered.get('tbc')('', ctx);
+
+  assert.ok(appended.some((e) => e.data.reason === 'command' && e.data.tbc === true));
+});
+
+test('asking for the state the session already has writes nothing new', async () => {
+  const { pi, ctx, hooks, appended, commands: registered } = createHarness();
+  createExtension(pi);
+  await hooks.get('session_start')({ reason: 'startup' }, ctx);
+  const before = appended.length;
+
+  await registered.get('wip')('', ctx);
+  await registered.get('wip')('', ctx);
+  assert.equal(appended.length, before, 'no duplicate in_progress records');
+
+  await registered.get('tbc-on')('', ctx);
+  assert.equal(appended.length, before + 1, 'a real change does append');
 });
 
 test('/tbc toggles, /done and /wip override by hand', async () => {

@@ -74,6 +74,11 @@ export function latestContinuity(entries: readonly unknown[]): Continuity {
   return best?.value ?? { status: "in_progress", tbc: false };
 }
 
+/** Whether this transcript was ever tracked, so a late-loaded extension can adopt it. */
+export function isTracked(entries: readonly unknown[]): boolean {
+  return (entries ?? []).some((entry) => continuityOf(entry) !== undefined);
+}
+
 export function segmentFor(state: Continuity): {
   id: string;
   text: string | undefined;
@@ -87,6 +92,8 @@ export function segmentFor(state: Continuity): {
 export default function createExtension(pi: ExtensionAPI): void {
   let tracked = false;
   let closed = false;
+  let sessionFile: string | undefined;
+  let written: string | undefined;
   let state: Continuity = { status: "in_progress", tbc: false };
 
   pi.events.emit("powerbar:register-segment", { id: SEGMENT_ID, label: "Session Continuity" });
@@ -98,19 +105,45 @@ export default function createExtension(pi: ExtensionAPI): void {
   function write(next: Continuity, reason: string): void {
     state = { status: next.status, tbc: next.tbc };
     if (tracked) {
-      const record: ContinuityRecord = {
-        ...state,
-        at: new Date().toISOString(),
-        pid: process.pid,
-        reason,
-      };
-      try {
-        pi.appendEntry(CONTINUITY_ENTRY, record);
-      } catch {
-        // A session that cannot be written to must not break the run.
+      // Repeated commands that ask for the state the session already has must
+      // not bloat the transcript with identical records.
+      const key = `${sessionFile}|${state.status}|${state.tbc}`;
+      if (key !== written) {
+        written = key;
+        const record: ContinuityRecord = {
+          ...state,
+          at: new Date().toISOString(),
+          pid: process.pid,
+          reason,
+        };
+        try {
+          pi.appendEntry(CONTINUITY_ENTRY, record);
+        } catch {
+          // A session that cannot be written to must not break the run.
+        }
       }
     }
     emitSegment();
+  }
+
+  function rememberSession(ctx: ExtensionContext): void {
+    try {
+      const file = ctx.sessionManager.getSessionFile?.();
+      sessionFile = typeof file === "string" ? file : undefined;
+    } catch {
+      sessionFile = undefined;
+    }
+  }
+
+  // A session opened before the extension was installed (or loaded later with
+  // /reload) never saw session_start: adopt it so it is listable at all.
+  function adoptUnlessTracked(ctx: ExtensionContext, reason: string): void {
+    if (tracked) return;
+    if (ctx.mode !== "tui") return;
+    rememberSession(ctx);
+    tracked = true;
+    closed = false;
+    write({ status: "in_progress", tbc: false }, reason);
   }
 
   // Closing the session is one-shot: /done, the quit hook, and the process exit
@@ -122,15 +155,35 @@ export default function createExtension(pi: ExtensionAPI): void {
   }
 
   function setByCommand(ctx: ExtensionContext, patch: Partial<Continuity>, message: string): void {
-    write({ status: patch.status ?? state.status, tbc: patch.tbc ?? state.tbc }, "command");
+    if (!tracked) {
+      // Marking a session by hand means it wants to be tracked, even when the
+      // extension came into this session after it had already started.
+      adoptUnlessTracked(ctx, "command");
+      if (!tracked) return;
+    }
+    const next: Continuity = {
+      status: patch.status ?? state.status,
+      // An explicit marker wins over the state adoption above just did.
+      tbc: patch.tbc ?? state.tbc,
+    };
+    write(next, "command");
     ctx.ui.notify(message, "info");
   }
 
   pi.on("session_start", async (event, ctx) => {
+    const entries = ctx.sessionManager.getEntries?.() ?? [];
+
     // An extension reload rebinds to the same session file: rebuild the state,
-    // but neither rewrite it nor drop the user's TBC marker.
+    // but neither rewrite it nor drop the user's TBC marker. A transcript with
+    // no record at all was running before the extension existed, so adopt it.
     if (event?.reason === "reload") {
-      state = latestContinuity(ctx.sessionManager.getEntries?.() ?? []);
+      if (!isTracked(entries)) {
+        adoptUnlessTracked(ctx, "reload");
+        return;
+      }
+      rememberSession(ctx);
+      state = latestContinuity(entries);
+      closed = state.status === "done" && !state.tbc;
       emitSegment();
       return;
     }
@@ -139,8 +192,10 @@ export default function createExtension(pi: ExtensionAPI): void {
       tracked = false;
       return;
     }
+    rememberSession(ctx);
     tracked = true;
     closed = false;
+    written = undefined;
     // Opening a session again is continuing it: the TBC marker is spent.
     write({ status: "in_progress", tbc: false }, event?.reason ?? "start");
   });

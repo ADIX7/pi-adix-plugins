@@ -14,7 +14,10 @@ Every session records its own state inside its transcript as a custom entry
 | Crash, hard kill, power loss | stays `in_progress` |
 | Extension reload, `/new`, `/resume`, `/fork` teardown | untouched — the work carries on |
 
-Headless runs (`--print`, RPC) are one-shot calls and are not tracked.
+Headless runs (`--print`, RPC) are one-shot calls and are not tracked. A session
+already running when the extension arrives (installed or enabled mid-session) is
+adopted on `/reload`, or on its first `/tbc`-`/done`-`/wip`, so it becomes listable
+too.
 
 ## Commands
 
