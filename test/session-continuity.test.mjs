@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import createExtension, { latestContinuity, segmentFor } from '../packages/pi-session-continuity/index.ts';
+
+function createHarness({ mode = 'tui', entries = [] } = {}) {
+  const hooks = new Map();
+  const commands = new Map();
+  const appended = [];
+  const updates = [];
+  const notifications = [];
+  return {
+    appended,
+    updates,
+    notifications,
+    commands,
+    pi: {
+      on: (name, handler) => hooks.set(name, handler),
+      registerCommand: (name, { handler }) => commands.set(name, handler),
+      appendEntry: (customType, data) => appended.push({ type: 'custom', customType, data }),
+      events: {
+        emit: (name, data) => {
+          if (name === 'powerbar:update') updates.push(data);
+        },
+      },
+    },
+    ctx: {
+      mode,
+      sessionManager: { getEntries: () => entries },
+      ui: { notify: (message) => notifications.push(message) },
+    },
+    hooks,
+  };
+}
+
+const record = (status, tbc, at) => ({
+  type: 'custom',
+  customType: 'adix-session-continuity',
+  timestamp: at,
+  data: { status, tbc, at },
+});
+
+test('a session starts as not done and announces the segment', async () => {
+  const { pi, ctx, hooks, appended, updates } = createHarness();
+  createExtension(pi);
+  await hooks.get('session_start')({ reason: 'startup' }, ctx);
+
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].data.status, 'in_progress');
+  assert.equal(appended[0].data.tbc, false);
+  assert.equal(appended[0].data.reason, 'startup');
+  assert.equal(updates.at(-1).text, '⚠ open');
+});
+
+test('headless runs are not tracked', async () => {
+  const { pi, ctx, hooks, appended } = createHarness({ mode: 'print' });
+  createExtension(pi);
+  await hooks.get('session_start')({ reason: 'startup' }, ctx);
+  await hooks.get('session_shutdown')({ reason: 'quit' }, ctx);
+
+  assert.deepEqual(appended, []);
+});
+
+test('a clean quit closes the session, a reload does not', async () => {
+  const reload = createHarness();
+  createExtension(reload.pi);
+  await reload.hooks.get('session_start')({ reason: 'startup' }, reload.ctx);
+  await reload.hooks.get('session_shutdown')({ reason: 'reload' }, reload.ctx);
+  assert.equal(reload.appended.at(-1).data.status, 'in_progress');
+
+  const quit = createHarness();
+  createExtension(quit.pi);
+  await quit.hooks.get('session_start')({ reason: 'startup' }, quit.ctx);
+  await quit.hooks.get('session_shutdown')({ reason: 'quit' }, quit.ctx);
+  await quit.hooks.get('session_shutdown')({ reason: 'quit' }, quit.ctx);
+  assert.equal(quit.appended.at(-1).data.status, 'done');
+  assert.equal(quit.appended.filter((e) => e.data.status === 'done').length, 1, 'one closing write only');
+});
+
+test('resuming spends the to-be-continued marker, closing keeps it', async () => {
+  const { pi, ctx, hooks, appended, commands: registered } = createHarness();
+  createExtension(pi);
+  await hooks.get('session_start')({ reason: 'resume' }, ctx);
+  await registered.get('tbc-on')('', ctx);
+  await hooks.get('session_shutdown')({ reason: 'quit' }, ctx);
+
+  assert.equal(appended.at(-2).data.tbc, true);
+  assert.equal(appended.at(-2).data.status, 'in_progress');
+  assert.equal(appended.at(-1).data.tbc, true, 'TBC survives a clean exit');
+  assert.equal(appended.at(-1).data.status, 'done');
+
+  const reopened = createHarness({ entries: [appended.at(-1)] });
+  createExtension(reopened.pi);
+  await reopened.hooks.get('session_start')({ reason: 'resume' }, reopened.ctx);
+  assert.equal(reopened.appended.at(-1).data.tbc, false);
+  assert.equal(reopened.appended.at(-1).data.status, 'in_progress');
+});
+
+test('a reload rebuilds state without rewriting it', async () => {
+  const entries = [record('in_progress', true, '2026-12-08T08:00:00.000Z')];
+  const { pi, ctx, hooks, appended, updates } = createHarness({ entries });
+  createExtension(pi);
+  await hooks.get('session_start')({ reason: 'reload' }, ctx);
+
+  assert.deepEqual(appended, []);
+  assert.equal(updates.at(-1).text, '⏳ TBC');
+});
+
+test('/tbc toggles, /done and /wip override by hand', async () => {
+  const { pi, ctx, hooks, appended, commands: registered } = createHarness();
+  createExtension(pi);
+  await hooks.get('session_start')({ reason: 'startup' }, ctx);
+  const run = (name) => registered.get(name)('', ctx);
+
+  await run('tbc');
+  assert.equal(appended.at(-1).data.tbc, true);
+  await run('tbc');
+  assert.equal(appended.at(-1).data.tbc, false);
+  await run('tbc-on');
+  await run('done');
+  assert.equal(appended.at(-1).data.status, 'done');
+  assert.equal(appended.at(-1).data.tbc, true);
+  await hooks.get('session_shutdown')({ reason: 'quit' }, ctx);
+  assert.equal(appended.filter((e) => e.data.status === 'done').length, 1, '/done already closed it');
+
+  await run('wip');
+  assert.equal(appended.at(-1).data.status, 'in_progress');
+});
+
+test('the newest record wins wherever it sits, unknown state counts as open', () => {
+  const closed = record('done', false, '2026-12-08T10:00:00.000Z');
+  const opened = record('in_progress', false, '2026-12-08T09:00:00.000Z');
+  assert.deepEqual(latestContinuity([closed, opened]), { status: 'done', tbc: false });
+  assert.deepEqual(latestContinuity([opened, closed]), { status: 'done', tbc: false });
+  assert.deepEqual(latestContinuity([]), { status: 'in_progress', tbc: false });
+  assert.deepEqual(
+    latestContinuity([{ type: 'custom', customType: 'plan-tools', data: { tools: [] } }, closed]),
+    { status: 'done', tbc: false },
+  );
+  assert.deepEqual(segmentFor({ status: 'done', tbc: true }).text, '⏳ TBC');
+});

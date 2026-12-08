@@ -1,0 +1,24 @@
+{
+  "name": "@adix7/pi-session-continuity",
+  "version": "0.1.0",
+  "description": "Track whether a Pi session is finished, so unfinished ones can be resumed later.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "files": [
+    "index.ts"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

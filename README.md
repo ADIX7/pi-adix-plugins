@@ -1,10 +1,11 @@
 # Pi Adix Plugins
 
-Four independently installable Pi extensions:
+Five independently installable Pi extensions:
 
 | Package | Purpose |
 | --- | --- |
 | [`@adix7/jj-powerbar`](packages/jj-powerbar) | Jujutsu and Git status |
+| [`@adix7/pi-session-continuity`](packages/pi-session-continuity) | Not-done / to-be-continued marker per session, for resuming them later |
 | [`@adix7/pi-plan-custom`](packages/pi-plan-custom) | Relaxed and strict planning modes |
 | [`@adix7/powerbar-context-extra`](packages/powerbar-context-extra) | Context usage in Powerbar |
 | [`@adix7/pi-session-rename`](packages/pi-session-rename) | Session titles, choosing the model from what each configured provider reports at that moment (AGPL-3.0-only fork) |
