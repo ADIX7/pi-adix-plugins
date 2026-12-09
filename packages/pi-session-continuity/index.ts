@@ -92,14 +92,26 @@ export function segmentFor(state: Continuity): {
 export default function createExtension(pi: ExtensionAPI): void {
   let tracked = false;
   let closed = false;
+  // Set once this instance's session has been replaced or the process is closing:
+  // pi invalidates the runtime it was created with, so `pi` may no longer be used.
+  let detached = false;
   let sessionFile: string | undefined;
   let written: string | undefined;
   let state: Continuity = { status: "in_progress", tbc: false };
 
-  pi.events.emit("powerbar:register-segment", { id: SEGMENT_ID, label: "Session Continuity" });
+  function safeEmit(name: string, data: unknown): void {
+    try {
+      pi.events.emit(name, data);
+    } catch {
+      // A runtime torn down by a session replacement, or a powerbar that is
+      // already gone, must not break the run: the state itself is on disk.
+    }
+  }
+
+  safeEmit("powerbar:register-segment", { id: SEGMENT_ID, label: "Session Continuity" });
 
   function emitSegment(): void {
-    pi.events.emit("powerbar:update", segmentFor(state));
+    safeEmit("powerbar:update", segmentFor(state));
   }
 
   function write(next: Continuity, reason: string): void {
@@ -109,7 +121,6 @@ export default function createExtension(pi: ExtensionAPI): void {
       // not bloat the transcript with identical records.
       const key = `${sessionFile}|${state.status}|${state.tbc}`;
       if (key !== written) {
-        written = key;
         const record: ContinuityRecord = {
           ...state,
           at: new Date().toISOString(),
@@ -118,12 +129,26 @@ export default function createExtension(pi: ExtensionAPI): void {
         };
         try {
           pi.appendEntry(CONTINUITY_ENTRY, record);
+          // Only a record that reached the transcript may suppress the retry.
+          written = key;
         } catch {
           // A session that cannot be written to must not break the run.
         }
       }
     }
     emitSegment();
+  }
+
+  // The process exit hook is one-shot per instance: pi emits session_shutdown
+  // first ("quit" on exit, otherwise a replacement) and only then invalidates the
+  // runtime, so an instance whose session has moved on must drop its hook.
+  function onExit(): void {
+    if (tracked && !detached) close("exit");
+  }
+
+  function detach(): void {
+    detached = true;
+    process.off("exit", onExit);
   }
 
   function rememberSession(ctx: ExtensionContext): void {
@@ -208,14 +233,14 @@ export default function createExtension(pi: ExtensionAPI): void {
   pi.on("session_shutdown", async (event) => {
     // "reload" | "new" | "resume" | "fork" replace the runtime while the work
     // carries on; only a quit means the person left the session.
-    if (event?.reason !== "quit") return;
-    close("quit");
+    if (event?.reason === "quit") close("quit");
+    // Either way this instance is finished with its session: the replacement
+    // instance tracks the work from now on and installs its own exit hook.
+    detach();
   });
 
   // Covers Ctrl+C, Ctrl+D, SIGHUP, and SIGTERM when the hook above is skipped.
-  process.on("exit", () => {
-    if (tracked) close("exit");
-  });
+  process.on("exit", onExit);
 
   pi.registerCommand("tbc", {
     description: "Toggle 'to be continued' on this session",

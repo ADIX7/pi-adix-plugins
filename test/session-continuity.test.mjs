@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import createExtension, { latestContinuity, segmentFor } from '../packages/pi-session-continuity/index.ts';
 
-// Each harness is one extension instance, and every instance installs an exit hook;
-// the per-process listener cap is a leak warning meant for long-lived code.
+// Each harness is one extension instance, and every instance installs an exit hook
+// until its session is replaced; the per-process listener cap is a leak warning meant
+// for long-lived code.
 process.setMaxListeners(0);
 
 function createHarness({ mode = 'tui', entries = [] } = {}) {
@@ -12,17 +13,29 @@ function createHarness({ mode = 'tui', entries = [] } = {}) {
   const appended = [];
   const updates = [];
   const notifications = [];
+  // pi invalidates the runtime of an instance whose session was replaced: from then on
+  // every transcript write and every event emit through it throws.
+  const broken = { append: false, emit: false };
   return {
     appended,
     updates,
     notifications,
     commands,
+    broken,
+    stale() {
+      broken.append = true;
+      broken.emit = true;
+    },
     pi: {
       on: (name, handler) => hooks.set(name, handler),
       registerCommand: (name, { handler }) => commands.set(name, handler),
-      appendEntry: (customType, data) => appended.push({ type: 'custom', customType, data }),
+      appendEntry: (customType, data) => {
+        if (broken.append) throw new Error('stale runtime cannot write the transcript');
+        appended.push({ type: 'custom', customType, data });
+      },
       events: {
         emit: (name, data) => {
+          if (broken.emit) throw new Error('stale runtime cannot emit');
           if (name === 'powerbar:update') updates.push(data);
         },
       },
@@ -37,6 +50,13 @@ function createHarness({ mode = 'tui', entries = [] } = {}) {
     },
     hooks,
   };
+}
+
+/** Instantiate one extension and hand back the exit hook it installed. */
+function launch(harness) {
+  const before = new Set(process.listeners('exit'));
+  createExtension(harness.pi);
+  return process.listeners('exit').filter((listener) => !before.has(listener));
 }
 
 const record = (status, tbc, at) => ({
@@ -81,6 +101,64 @@ test('a clean quit closes the session, a reload does not', async () => {
   await quit.hooks.get('session_shutdown')({ reason: 'quit' }, quit.ctx);
   assert.equal(quit.appended.at(-1).data.status, 'done');
   assert.equal(quit.appended.filter((e) => e.data.status === 'done').length, 1, 'one closing write only');
+});
+
+test('an instance whose session was replaced goes silent and drops its exit hook', async () => {
+  for (const reason of ['reload', 'new', 'resume', 'fork']) {
+    const h = createHarness();
+    const exitHooks = launch(h);
+    assert.equal(exitHooks.length, 1, 'one exit hook per instance');
+    const exitHook = exitHooks[0];
+
+    await h.hooks.get('session_start')({ reason: 'startup' }, h.ctx);
+    const before = h.appended.length;
+
+    await h.hooks.get('session_shutdown')({ reason }, h.ctx);
+    h.stale();
+
+    assert.doesNotThrow(() => exitHook.call(process), `${reason}: no stale-ctx throw at exit`);
+    assert.equal(h.appended.length, before, `${reason}: a detached instance writes nothing`);
+    assert.equal(
+      process.listeners('exit').includes(exitHook),
+      false,
+      `${reason}: its exit hook is uninstalled`,
+    );
+  }
+});
+
+test('a clean quit also leaves no exit hook behind', async () => {
+  const h = createHarness();
+  const [exitHook] = launch(h);
+  await h.hooks.get('session_start')({ reason: 'startup' }, h.ctx);
+  await h.hooks.get('session_shutdown')({ reason: 'quit' }, h.ctx);
+
+  assert.equal(process.listeners('exit').includes(exitHook), false);
+  h.stale();
+  assert.doesNotThrow(() => exitHook.call(process));
+});
+
+test('a powerbar failure cannot lose the closing write', async () => {
+  const h = createHarness();
+  launch(h);
+  await h.hooks.get('session_start')({ reason: 'startup' }, h.ctx);
+  h.broken.emit = true;
+
+  await assert.doesNotReject(() => h.hooks.get('session_shutdown')({ reason: 'quit' }, h.ctx));
+  assert.equal(h.appended.at(-1).data.status, 'done');
+});
+
+test('a write the transcript refused is not recorded as done', async () => {
+  const h = createHarness();
+  launch(h);
+  await h.hooks.get('session_start')({ reason: 'startup' }, h.ctx);
+
+  h.broken.append = true;
+  await h.commands.get('done')('', h.ctx);
+  assert.equal(h.appended.at(-1).data.status, 'in_progress', 'the failed write is not recorded');
+
+  h.broken.append = false;
+  await h.commands.get('done')('', h.ctx);
+  assert.equal(h.appended.at(-1).data.status, 'done', 'the retry is not swallowed by the dedup key');
 });
 
 test('resuming spends the to-be-continued marker, closing keeps it', async () => {
