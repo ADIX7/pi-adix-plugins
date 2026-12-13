@@ -76,6 +76,21 @@ test('updates and resets the context usage segment', async () => {
   assert.deepEqual(updates.at(-1), { id: 'context-usage-extra', text: undefined });
 });
 
+test('formats large context windows with M and trims trailing zeros', async () => {
+  const { pi, ctx, hooks, updates } = createHarness();
+  contextExtra(pi);
+  for (const [window, label] of [
+    [1_000_000, '1M'],
+    [1_500_000, '1.5M'],
+    [1_048_576, '1.05M'],
+    [200_000, '200k'],
+  ]) {
+    ctx.getContextUsage = () => ({ tokens: 1000, contextWindow: window });
+    await hooks.get('turn_end')({}, ctx);
+    assert.match(updates.at(-1).suffix, new RegExp(`/ ${label}$`));
+  }
+});
+
 async function loadPlanMode() {
   const jiti = createJiti(import.meta.url);
   return jiti.import('../packages/pi-plan-custom/index.ts', { default: true });

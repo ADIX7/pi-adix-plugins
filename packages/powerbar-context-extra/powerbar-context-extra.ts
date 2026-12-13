@@ -17,7 +17,13 @@ function formatTokens(count: number): string {
 }
 
 function formatContextWindow(count: number): string {
-	return count >= 1_000 ? `${Math.round(count / 1_000)}k` : formatTokens(count);
+	if (count >= 1_000_000) {
+		return `${Number((count / 1_000_000).toFixed(2))}M`;
+	}
+	if (count >= 1_000) {
+		return `${Math.round(count / 1_000)}k`;
+	}
+	return formatTokens(count);
 }
 
 function getColor(pct: number): string {
