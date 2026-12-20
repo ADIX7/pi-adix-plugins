@@ -1,0 +1,12 @@
+{
+  "name": "@adix7/pi-context-management",
+  "description": "Branch-local, model-directed tool result archiving for Pi.",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "UNLICENSED",
+  "keywords": ["pi-package"],
+  "files": ["index.ts"],
+  "pi": { "extensions": ["./index.ts"] },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "*", "@earendil-works/pi-ai": "*", "typebox": "*" },
+  "publishConfig": { "access": "public" }
+}

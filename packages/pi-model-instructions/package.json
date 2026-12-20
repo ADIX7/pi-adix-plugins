@@ -1,0 +1,12 @@
+{
+  "name": "@adix7/pi-model-instructions",
+  "description": "Select lightweight instruction profiles by provider and model in Pi.",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "UNLICENSED",
+  "keywords": ["pi-package"],
+  "files": ["index.ts"],
+  "pi": { "extensions": ["./index.ts"] },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "*" },
+  "publishConfig": { "access": "public" }
+}

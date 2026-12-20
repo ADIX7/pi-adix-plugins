@@ -116,7 +116,7 @@ test('entering plan snapshots the unfiltered tools into the session', async () =
   const { pi, ctx, commands, appended } = createHarness(TOOLS);
   planMode(pi);
   await commands.get('plan')('', ctx);
-  assert.deepEqual(appended, [{ type: 'custom', customType: 'plan-tools', data: { tools: TOOLS } }]);
+  assert.deepEqual(appended, [{ type: 'custom', customType: 'plan-tools', data: { mode: 'plan', tools: TOOLS } }]);
 });
 
 test('/tree jump from a plan branch to an off branch restores write and edit', async () => {
@@ -210,9 +210,11 @@ test('a jumped-to branch does not get a duplicate mode message', async () => {
 
   h.setBranch([planEnter()]);
   await h.hooks.get('session_tree')({}, h.ctx);
-  assert.equal(await h.hooks.get('before_agent_start')({}, h.ctx), undefined);
-
+  const event = { systemPromptOptions: { sections: {} } };
+  assert.equal(await h.hooks.get('before_agent_start')(event, h.ctx), undefined);
+  assert.match(event.systemPromptOptions.sections.plan_mode, /never execute/);
   h.setBranch([planEnter(), planExit()]);
   await h.hooks.get('session_tree')({}, h.ctx);
-  assert.equal(await h.hooks.get('before_agent_start')({}, h.ctx), undefined);
+  assert.equal(await h.hooks.get('before_agent_start')(event, h.ctx), undefined);
+  assert.deepEqual(event.systemPromptOptions.sections, {});
 });

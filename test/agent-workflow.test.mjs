@@ -1,0 +1,268 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, appendFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { createJiti } from "jiti";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import instructions from "../packages/pi-model-instructions/index.ts";
+import management from "../packages/pi-context-management/index.ts";
+import { parse, scan } from "../packages/pi-session-analytics/history.ts";
+import { filter, summarize, render } from "../packages/pi-session-analytics/index.ts";
+
+const plan = await createJiti(import.meta.url).import("../packages/pi-plan-custom/index.ts", {
+  default: true,
+});
+const text = (value) => [{ type: "text", text: value }];
+function harness(t) {
+  const dir = mkdtempSync(join(tmpdir(), "pi-plugins-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => {
+    if (previous == null) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+  });
+  const sm = SessionManager.inMemory();
+  const hooks = {},
+    commands = {},
+    notices = [];
+  const ctx = {
+    sessionManager: sm,
+    model: { provider: "grace", id: "nvidia/Qwen" },
+    cwd: dir,
+    isProjectTrusted: () => false,
+    getContextUsage: () => ({ tokens: 2500, contextWindow: 10000 }),
+    hasUI: true,
+    ui: {
+      notify: (msg) => notices.push(msg),
+      confirm: async () => false,
+      setStatus() {},
+      theme: { fg: (_, s) => s },
+    },
+  };
+  const pi = {
+    on: (k, v) => {
+      hooks[k] = v;
+    },
+    registerCommand: (k, v) => {
+      commands[k] = (args) => v.handler(args, ctx);
+    },
+    appendEntry: (k, v) => sm.appendCustomEntry(k, v),
+    registerTool: (d) => {
+      pi.tool = d;
+    },
+    registerFlag() {},
+    registerShortcut() {},
+    getActiveTools: () => ["bash", "edit", "write"],
+    setActiveTools: (names) => {
+      pi.tools = names;
+    },
+    getFlag: () => false,
+    events: { emit() {} },
+  };
+  const run = (name, event = {}) => hooks[name](event, ctx);
+  return { dir, sm, ctx, pi, commands, run, notices };
+}
+
+test("plan persists before the next prompt; corrects missing tools without restricting Bash", async (t) => {
+  const { pi, commands, run, sm } = harness(t);
+  plan(pi);
+  run("session_start", { reason: "startup" });
+  await commands.plan("");
+  assert.equal(sm.getBranch().at(-1).data.mode, "plan");
+  assert.deepEqual(pi.tools, ["bash"]);
+  run("session_start", { reason: "reload" });
+  assert.equal(run("tool_call", { toolName: "bash" }), undefined);
+  assert.equal(run("tool_call", { toolName: "write" }).block, true);
+  const options = { sections: { other: "preserved" } };
+  for (let i = 0; i < 3; i++) run("before_agent_start", { systemPromptOptions: options });
+  assert.match(options.sections.plan_mode, /“go”/);
+  assert.equal(sm.getBranch().length, 1);
+  const messages = [
+    { role: "system", sections: options.sections },
+    ...["edit", "write"].map((toolName) => ({
+      role: "toolResult",
+      toolName,
+      isError: true,
+      content: text(`Tool ${toolName} not found`),
+    })),
+  ];
+  const result = run("context_with_system", { messages: structuredClone(messages) });
+  assert.equal(result.messages.length, 3);
+  for (const msg of result.messages.slice(1))
+    assert.match(msg.content[0].text, /Record the requested change/);
+  await commands.plan("");
+  run("before_agent_start", { systemPromptOptions: options });
+  assert.deepEqual(options.sections, { other: "preserved" });
+  assert.deepEqual(pi.tools, ["bash", "edit", "write"]);
+  assert.equal(run("context_with_system", { messages }), undefined);
+});
+
+test("profiles match nested models, ignore untrusted project, respond to overrides, reload and switches", async (t) => {
+  const { dir, ctx, pi, run, commands, sm } = harness(t);
+  writeFileSync(join(dir, "guide.md"), "short guide");
+  writeFileSync(
+    join(dir, "model-instructions.json"),
+    JSON.stringify({
+      profiles: { guided: { file: "guide.md" } },
+      rules: [{ match: ["grace/*"], profile: "guided" }],
+    }),
+  );
+  mkdirSync(join(dir, ".pi"));
+  writeFileSync(
+    join(dir, ".pi/model-instructions.json"),
+    JSON.stringify({ profiles: { guided: { instructions: ["local", "local"] } } }),
+  );
+  instructions(pi);
+  run("session_start");
+  const options = { sections: {} };
+  const apply = () => {
+    run("before_agent_start", { systemPromptOptions: options });
+    return options.sections.model_instructions;
+  };
+  assert.equal(apply(), "short guide");
+  assert.equal(apply(), "short guide");
+  assert.equal(sm.getBranch().length, 1);
+  await commands["model-instructions"]("use minimal");
+  assert.equal(apply(), undefined);
+  ctx.isProjectTrusted = () => true;
+  await commands["model-instructions"]("reload");
+  await commands["model-instructions"]("auto");
+  assert.equal(apply(), "local");
+  ctx.model.id = "other";
+  ctx.model.provider = "cloud";
+  run("model_select");
+  assert.equal(apply(), undefined);
+});
+
+function contextHarness(t) {
+  const h = harness(t);
+  const { pi, run, ctx, sm } = h;
+  management(pi);
+  run("session_start");
+  const call = (args, id = "call") => pi.tool.execute(id, args, undefined, undefined, ctx);
+  const result = {
+    role: "toolResult",
+    toolName: "bash",
+    toolCallId: "prior",
+    content: text("log".repeat(500)),
+    isError: false,
+    timestamp: 1,
+  };
+  const user = sm.appendMessage({ role: "user", content: text("instructions"), timestamp: 0 });
+  const id = sm.appendMessage(result);
+  const finish = (outcome = "completed") => {
+    const event = {
+      outcome,
+      toolResults: [{ ...result, toolName: "context_manage", toolCallId: "call" }],
+      message: { role: "assistant", usage: { input: 10, cacheRead: 5, cacheWrite: 0 } },
+      entries: [],
+      context: { contextEntries: sm.buildSessionProjection().entries },
+    };
+    const edits = run("turn_end", event)?.entries ?? [];
+    for (const e of edits) if (e.type === "context_edit") sm.appendContextEdit(e.targetId, e.replacement);
+    run("turn_start");
+    return edits;
+  };
+  const read = () =>
+    sm.buildSessionProjection().entries.find((e) => e.sourceEntry.id === id).messages[0].content[0].text;
+  return { ...h, call, id, user, read, finish };
+}
+
+test("native context projection shortens, recalls, restores, protects users and ignores aborted edits", async (t) => {
+  const { call, id, user, read, finish, commands, sm, run } = contextHarness(t);
+  await assert.rejects(call({ action: "inspect" }), /inactive/);
+  await commands["context-management"]("autonomous");
+  assert.match((await call({ action: "inspect" })).content[0].text, new RegExp(id));
+  await assert.rejects(call({ action: "archive", ids: [id, user] }), /protected/);
+  const original = read();
+  await call({ action: "shorten", entries: [{ id, summary: "important" }] });
+  assert.equal(read(), original);
+  finish();
+  assert.match(read(), /important/);
+  assert.equal(sm.getEntry(id).message.content[0].text, original);
+  assert.match((await call({ action: "recall", id, limit: 6 })).content[0].text, /loglog$/);
+  await call({ action: "restore", ids: [id] });
+  finish();
+  assert.equal(read(), original);
+  await call({ action: "archive", ids: [id] });
+  finish("aborted");
+  assert.equal(read(), original);
+  await call({ action: "archive", ids: [id] });
+  finish();
+  assert.match(read(), /archive/);
+  sm.appendContextEdit(id, { content: "other extension" });
+  await assert.rejects(call({ action: "recall", id }), /ineligible/);
+  const messages = [{ role: "toolResult", toolCallId: "call", content: text("receipt") }];
+  assert.match(run("context_with_system", { messages }).messages[0].content.at(-1).text, /ctx ~2500/);
+});
+
+test("review denial and headless mode leave history unchanged", async (t) => {
+  const { ctx, commands, id, call, read, finish } = contextHarness(t);
+  await commands["context-management"]("review");
+  for (const ui of [true, false]) {
+    ctx.hasUI = ui;
+    assert.match((await call({ action: "archive", ids: [id] })).content[0].text, /Not approved/);
+    finish();
+    assert.equal(read().length, 1500);
+  }
+});
+
+test("analytics separates profiles, ignores malformed lines, deduplicates forks and refreshes changed files", async (t) => {
+  const { dir } = harness(t);
+  const folder = join(dir, "sessions");
+  mkdirSync(folder);
+  const rows = [
+    { type: "session", id: "a", cwd: "/example" },
+    { type: "custom", customType: "model-instructions", data: { profile: "guided", version: "v1" } },
+    { type: "message", message: { role: "user", content: "private prompt" } },
+    {
+      type: "message",
+      message: {
+        role: "assistant",
+        model: "flash",
+        provider: "grace",
+        content: [{ type: "toolCall", name: "edit", id: "c" }],
+      },
+    },
+    {
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "c",
+        toolName: "edit",
+        isError: true,
+        content: text("Found 2 occurrences of private text"),
+      },
+    },
+  ];
+  const lines = rows.map((row, i) =>
+    JSON.stringify({ id: String(i), timestamp: new Date(i).toISOString(), ...row }),
+  );
+  const file = join(folder, "a.jsonl");
+  writeFileSync(file, lines.join("\n") + "\nbad\n");
+  writeFileSync(
+    join(folder, "b.jsonl"),
+    [JSON.stringify({ type: "session", id: "b" }), ...lines.slice(1)].join("\n"),
+  );
+  assert.doesNotMatch(JSON.stringify(parse(lines, file)), /private/);
+  const report = await scan(dir);
+  assert.equal(report.skipped, 1);
+  assert.equal(report.sessions, 2);
+  const data = filter(report.samples, ["model=flash", "profile=guided"]);
+  assert.equal(summarize(data).editErrors, 1);
+  assert.match(render(data, "errors").join(" "), /ambiguous/);
+  assert.deepEqual(await scan(dir), report);
+  appendFileSync(
+    file,
+    JSON.stringify({
+      id: "6",
+      timestamp: new Date(6).toISOString(),
+      type: "custom",
+      customType: "analytics-rating",
+      data: { rating: "good" },
+    }),
+  );
+  assert.equal(summarize((await scan(dir)).samples)["rating:good"], 1);
+});
