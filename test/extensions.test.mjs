@@ -96,6 +96,84 @@ async function loadPlanMode() {
   return jiti.import('../packages/pi-plan-custom/index.ts', { default: true });
 }
 
+async function reminderHarness(patterns = 'grace/*', interval = '10') {
+  const { registerPlanMode } = await createJiti(import.meta.url).import('../packages/pi-plan-custom/index.ts');
+  const h = createHarness(TOOLS);
+  registerPlanMode(h.pi, patterns, interval);
+  h.ctx.model = { provider: 'grace', id: 'nvidia/Qwen3.8-Flash-Next-FP4-Local' };
+  const run = (name, event = {}) => h.hooks.get(name)(event, h.ctx);
+  const toggle = () => h.commands.get('plan')('', h.ctx);
+  function reminder() {
+    const messages = [{ role: 'system', content: 'base' }, { role: 'user', content: 'go' }];
+    const output = run('context_with_system', { messages })?.messages ?? messages;
+    assert.equal(messages.length, 2);
+    const reminders = output.filter(m => m.sections?.plan_reminder);
+    assert.ok(reminders.length <= 1);
+    if (reminders.length) assert.equal(output.at(-1), reminders[0]);
+    return reminders[0]?.sections.plan_reminder;
+  }
+  return { ...h, run, toggle, reminder };
+}
+
+test('reminders follow repeated toggles, not earlier approvals, without session entries', async () => {
+  const h = await reminderHarness();
+  assert.equal(h.reminder(), undefined);
+  for (const mode of ['PLAN', 'EXECUTION', 'PLAN', 'EXECUTION', 'PLAN']) {
+    await h.toggle();
+    h.run('before_agent_start', { systemPromptOptions: { sections: {} } });
+    assert.match(h.reminder(), new RegExp(`CURRENT MODE: ${mode}`));
+    assert.equal(h.reminder(), undefined);
+  }
+  assert.equal(h.appended.length, 5);
+  assert.equal(h.run('tool_call', { toolName: 'bash', input: { command: 'python3 -c "print(42)"' } }), undefined);
+});
+
+test('provider-aware rules support nested IDs, exclusions, re-inclusion and live switches', async () => {
+  const h = await reminderHarness(['GRACE/*', '!grace/*qwen*', 'grace/nvidia/Qwen3.8-*', '*/special']);
+  await h.toggle();
+  assert.match(h.reminder(), /MODE: PLAN/);
+  for (const [provider, id, expected] of [
+    ['grace', 'Qwen3.7', false], ['other', 'nvidia/Qwen3.8-Flash', false],
+    ['other', 'special', true], ['grace', 'other', true], ['grace_direct', 'other', false],
+  ]) {
+    h.ctx.model = { provider, id };
+    assert.equal(Boolean(h.reminder()), expected);
+  }
+});
+
+test('periodic reminders count assistant turns, reset on prompts and stop on exit', async () => {
+  const h = await reminderHarness('grace/*, !grace/*opus*', '2');
+  await h.toggle();
+  assert.match(h.reminder(), /MODE: PLAN/);
+  h.run('turn_end');
+  assert.equal(h.reminder(), undefined);
+  h.run('before_agent_start', { systemPromptOptions: { sections: {} } });
+  assert.match(h.reminder(), /MODE: PLAN/);
+  h.run('turn_end');
+  assert.equal(h.reminder(), undefined);
+  h.run('turn_end');
+  assert.match(h.reminder(), /MODE: PLAN/);
+  await h.toggle();
+  assert.match(h.reminder(), /MODE: EXECUTION/);
+  h.run('turn_end');
+  h.run('turn_end');
+  assert.equal(h.reminder(), undefined);
+});
+
+test('event-only reminders restore branch state and refresh after compaction', async () => {
+  const h = await reminderHarness('*/*qwen*', 0);
+  h.setBranch([planEnter(true)]);
+  h.run('session_start', { reason: 'resume' });
+  assert.match(h.reminder(), /MODE: PLAN/);
+  for (let i = 0; i < 20; i++) h.run('turn_end');
+  assert.equal(h.reminder(), undefined);
+  h.run('session_compact');
+  assert.match(h.reminder(), /MODE: PLAN/);
+  h.setBranch([]);
+  h.run('session_tree');
+  assert.equal(h.reminder(), undefined);
+});
+
 test('both plan commands filter tools and restore the previous list', async () => {
   const planMode = await loadPlanMode();
   const { pi, ctx, commands } = createHarness(TOOLS);

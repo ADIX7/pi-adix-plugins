@@ -18,7 +18,26 @@ Start the plan with the goal. Include relevant decisions, acceptance criteria an
 const blocked =
   "Plan mode is active. Edit and write are intentionally unavailable. Do not modify files through Bash or any alternative tool. Record the requested change in the plan instead.";
 
+function reminderMatcher(value: unknown) {
+  const patterns = Array.isArray(value) ? value : String(value ?? "").split(",");
+  const rules = patterns.flatMap((item) => {
+    if (typeof item !== "string") return [];
+    const pattern = item.trim();
+    const include = !pattern.startsWith("!");
+    const [provider, ...parts] = pattern.slice(include ? 0 : 1).split("/");
+    if (!provider || !parts.join("/")) return [];
+    const escape = (s: string) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+    const source = escape(provider).replaceAll("*", "[^/]*") + "/" + escape(parts.join("/")).replaceAll("*", ".*");
+    return [{ include, regex: new RegExp(`^${source}$`, "i") }];
+  });
+  return (model: string) => rules.findLast(({ regex }) => regex.test(model))?.include ?? false;
+}
+
 export default function planModeExtension(pi: ExtensionAPI) {
+  registerPlanMode(pi, getSetting("plan", "reminderModels"), getSetting("plan", "reminderInterval", "10"));
+}
+
+export function registerPlanMode(pi: ExtensionAPI, patterns: unknown, interval: string | number) {
   pi.events.emit("powerbar:register-segment", { id: "plan-mode", label: "Plan Mode" });
   pi.events.emit("pi-extension-settings:register", {
     name: "plan",
@@ -29,8 +48,26 @@ export default function planModeExtension(pi: ExtensionAPI) {
         description: "Shortcut to toggle plan mode. Example: tab",
         defaultValue: "",
       },
+      {
+        id: "reminderModels",
+        label: "Reminder models",
+        description: "Ordered provider/model patterns, comma separated. ! excludes; last match wins. Reload to apply.",
+        defaultValue: "",
+      },
+      {
+        id: "reminderInterval",
+        label: "Reminder interval",
+        description: "Assistant turns between planning reminders. 0 disables periodic reminders. Reload to apply.",
+        defaultValue: "10",
+      },
     ],
   });
+  const matches = reminderMatcher(patterns);
+  const every = /^\d+$/.test(String(interval)) ? Number(interval) : 10;
+  let hasPlanned = false;
+  let pending = false;
+  let turns = 0;
+  let lastModel = "";
   let mode: Mode = "off";
   let original: string[] = [];
   const migrated = new Set<string | null>();
@@ -38,6 +75,8 @@ export default function planModeExtension(pi: ExtensionAPI) {
   function apply(next: Mode, ctx: ExtensionContext) {
     mode = next;
     const active = mode !== "off";
+    hasPlanned ||= active;
+    pending = hasPlanned;
     pi.setActiveTools(
       active
         ? original.filter((name) => (mode === "plan-strict" ? strictTools.has(name) : !writes.has(name)))
@@ -68,6 +107,7 @@ export default function planModeExtension(pi: ExtensionAPI) {
       if (Array.isArray(data?.tools)) snapshot ??= data.tools;
       if (next && snapshot) break;
     }
+    hasPlanned = next !== undefined;
     if (mode === "off") original = pi.getActiveTools();
     // The live startup loadout includes new plugins and respects --tools. Old
     // branch snapshots may contain tools explicitly disabled in this runtime.
@@ -120,12 +160,21 @@ export default function planModeExtension(pi: ExtensionAPI) {
   pi.on("session_tree", (_, ctx) => restore(ctx));
   pi.on("before_agent_start", ({ systemPromptOptions: options }) => {
     if (mode === "off") delete options.sections.plan_mode;
-    else options.sections.plan_mode = instructions;
+    else {
+      options.sections.plan_mode = instructions;
+      pending = true;
+    }
   });
   pi.on("tool_call", (event) => {
     if (mode !== "off" && writes.has(event.toolName)) return { block: true, reason: blocked };
   });
-  pi.on("context_with_system", ({ messages }) => {
+  pi.on("session_compact", () => {
+    pending = hasPlanned;
+  });
+  pi.on("turn_end", () => {
+    if (mode !== "off" && every > 0 && ++turns >= every) pending = true;
+  });
+  pi.on("context_with_system", ({ messages }, ctx) => {
     // Missing tools skip tool_call. Correct the provider view only, leaving the
     // original error in the session. Don't replay obsolete legacy reminders.
     const result = messages.filter((m) => m.role !== "custom" || !legacy.has(m.customType));
@@ -152,6 +201,26 @@ export default function planModeExtension(pi: ExtensionAPI) {
           plan_mode: mode === "off" ? null : `<plan_mode>\n${instructions}\n</plan_mode>`,
         },
       });
+      changed = true;
+    }
+    // Read the live model so switches during a run and simultaneous triggers coalesce.
+    const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
+    if (model !== lastModel) {
+      lastModel = model;
+      pending = hasPlanned;
+    }
+    if (pending && matches(model)) {
+      const reminder = mode === "off"
+        ? "CURRENT MODE: EXECUTION. Plan mode is disabled. Earlier plan-mode restrictions no longer apply."
+        : "CURRENT MODE: PLAN — READ ONLY. Earlier implementation approvals and mode statements no longer apply. Bash and Python research is allowed. Do not modify files, system state or external resources. Only the harness can exit plan mode.";
+      result.push({
+        role: "system",
+        content: "",
+        timestamp: Date.now(),
+        sections: { plan_reminder: `<system_reminder>\n${reminder}\n</system_reminder>` },
+      });
+      turns = 0;
+      pending = false;
       changed = true;
     }
     if (changed) return { messages: result };
