@@ -132,7 +132,7 @@ export default function contextManagement(pi: ExtensionAPI) {
     executionMode: "sequential",
     parameters,
     description:
-      "Manage completed text tool results. inspect (largest first); recall id (offset/limit in characters); archive ids; shorten entries [{id,summary}]; restore ids. Batch large savings: editing old results invalidates cached prefixes. Changes apply after the tool round.",
+      "Manage completed text tool results. Call inspect first (largest results first). Copy result IDs from its first column; never invent IDs or use tool call IDs. Actions: recall id (offset/limit in characters); archive ids; shorten entries [{id,summary}]; restore ids. Batch large savings: editing old results invalidates cached prefixes. Changes apply after the tool round.",
     async execute(call, args, signal, _, ctx) {
       const { mode, editable } = policy(ctx);
       if (!editable) throw Error("Context management inactive");
@@ -143,18 +143,23 @@ export default function contextManagement(pi: ExtensionAPI) {
           .sort((a, b) => b[1].text.length - a[1].text.length)
           .slice(offset, offset + Math.min(args.limit ?? 15, 40));
         return response(
-          `${rows.size} results (current/original characters)\n` +
+          `${rows.size} results\nResult ID | Tool | Current/original characters | Preview\n` +
             page
               .map(
                 ([id, r]) =>
-                  `${id} ${r.name} ${r.text.length}/${r.original.length} ${r.text.slice(0, 60).replace(/\s+/g, " ")}`,
+                  `${id} | ${r.name} | ${r.text.length}/${r.original.length} | ${r.text.slice(0, 60).replace(/\s+/g, " ")}`,
               )
               .join("\n"),
         );
       }
+      function getResult(id: string) {
+        const row = rows.get(id);
+        if (!row)
+          throw Error(`Unknown or ineligible result ID: ${id}. Call context_manage with action "inspect" and copy a result ID from the first column.`);
+        return row;
+      }
       if (args.action === "recall") {
-        const row = rows.get(args.id ?? "");
-        if (!row) throw Error("Unknown or ineligible result");
+        const row = getResult(args.id ?? "");
         return response(
           `${row.original.length} characters, offset ${offset}\n${row.original.slice(offset, offset + Math.min(args.limit ?? 4000, 10000))}`,
         );
@@ -165,8 +170,8 @@ export default function contextManagement(pi: ExtensionAPI) {
       if (!targets?.length) throw Error(action === "shorten" ? "Provide entries" : "Provide ids");
       const used = new Set([...pending.values()].flat().map((c) => c.id));
       const changes = targets.map(({ id, summary }) => {
-        const row = rows.get(id);
-        if (!row || used.has(id)) throw Error(`Unknown, duplicate or protected result: ${id}`);
+        const row = getResult(id);
+        if (used.has(id)) throw Error(`Duplicate result ID: ${id}. Target each result only once per tool round.`);
         used.add(id);
         if (action === "restore" && !row.archived) throw Error("Already original");
         if (action === "shorten" && !summary.trim()) throw Error("Missing summary");

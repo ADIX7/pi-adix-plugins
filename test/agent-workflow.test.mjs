@@ -170,12 +170,31 @@ function contextHarness(t) {
   return { ...h, call, id, user, read, finish };
 }
 
+test("context management guides invalid IDs back to inspect and rejects duplicate targets", async (t) => {
+  const { call, commands, id, read, finish } = contextHarness(t);
+  await commands["context-management"]("autonomous");
+  await assert.rejects(
+    call({ action: "shorten", entries: [{ id: "toolu_bdrk_fake", summary: "summary" }] }),
+    /ineligible result ID: toolu_bdrk_fake.*inspect/,
+  );
+  await assert.rejects(call({ action: "recall", id: "prior" }), /ineligible result ID: prior.*inspect/);
+  await assert.rejects(call({ action: "archive", ids: [id, id] }), /Duplicate result ID.*only once/);
+  const listing = (await call({ action: "inspect" })).content[0].text;
+  const [, header, first] = listing.split("\n");
+  assert.match(header, /^Result ID/);
+  const resultId = first.split(" | ")[0];
+  assert.equal(resultId, id);
+  await call({ action: "shorten", entries: [{ id: resultId, summary: "summary" }] });
+  await assert.rejects(call({ action: "archive", ids: [id] }, "other"), /Duplicate result ID/);
+  finish();
+  assert.match(read(), /summary/);
+});
+
 test("native context projection shortens, recalls, restores, protects users and ignores aborted edits", async (t) => {
   const { call, id, user, read, finish, commands, sm, run } = contextHarness(t);
   await assert.rejects(call({ action: "inspect" }), /inactive/);
   await commands["context-management"]("autonomous");
-  assert.match((await call({ action: "inspect" })).content[0].text, new RegExp(id));
-  await assert.rejects(call({ action: "archive", ids: [id, user] }), /protected/);
+  await assert.rejects(call({ action: "archive", ids: [id, user] }), /ineligible.*inspect/);
   const original = read();
   await call({ action: "shorten", entries: [{ id, summary: "important" }] });
   assert.equal(read(), original);
