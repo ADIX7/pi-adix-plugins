@@ -1,13 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import profiles from "../packages/pi-tool-profiles/index.ts";
 
 const base = ["bash", "read", "edit", "write", "tool_search", "context_manage", "contact_supervisor"];
 const optional = ["grep", "find", "ls", "mcp__docs", "subagent", "intercom", "pi_claude_marketplace_list"];
 const extras = ["policy", "pinned", "custom", "mcp__native"];
 
-function fixture(t, profile, branch = []) {
-  for (const [key, value] of Object.entries({ PI_TOOL_PROFILE: profile, PI_TOOL_PROFILE_KEEP: "pinned" })) {
+function fixture(t, profile, branch = [], rules = []) {
+  const dir = mkdtempSync(join(tmpdir(), "pi-loadout-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "tool-profiles.json"), JSON.stringify({ rules }));
+  for (const [key, value] of Object.entries({
+    PI_CODING_AGENT_DIR: dir,
+    PI_TOOL_PROFILE: profile,
+    PI_TOOL_PROFILE_KEEP: "pinned",
+  })) {
     const old = process.env[key];
     process.env[key] = value;
     t.after(() => {
@@ -18,7 +28,16 @@ function fixture(t, profile, branch = []) {
   const hooks = {},
     commands = {},
     listeners = {};
-  const ctx = { sessionManager: { getBranch: () => branch }, isIdle: () => true, ui: { notify() {} } };
+  let notice;
+  const ctx = {
+    sessionManager: { getBranch: () => branch },
+    isIdle: () => true,
+    ui: {
+      notify(text) {
+        notice = text;
+      },
+    },
+  };
   let tool,
     hidden = [];
   let active = [...base, ...optional, ...extras];
@@ -36,7 +55,10 @@ function fixture(t, profile, branch = []) {
     on: (key, fn) => {
       hooks[key] = fn;
     },
+    getSettings: () => ({ modelThinkingLevels: { "grace/vendor/model": "high" } }),
+    getThinkingLevel: () => "off",
     events: {
+      emit: (key, data) => listeners[key]?.(data),
       on: (key, fn) => {
         listeners[key] = fn;
       },
@@ -65,7 +87,14 @@ function fixture(t, profile, branch = []) {
     },
     select: (name) => commands["tool-profile"](name, ctx),
     search: async (query) => (await tool.execute("id", { query })).content[0].text,
-    model: () => hooks.model_select({}, ctx),
+    model: (provider, id) => {
+      ctx.model = { provider, id };
+      hooks.model_select?.({ model: ctx.model }, ctx);
+    },
+    report: async () => {
+      await commands.harness("", ctx);
+      return notice;
+    },
     tree: () => hooks.session_tree({}, ctx),
     analytics() {
       const data = { hidden: [] };
@@ -78,6 +107,34 @@ function fixture(t, profile, branch = []) {
     },
   };
 }
+
+test("model rules follow selection, allow manual overrides and report fallback without guessing", async (t) => {
+  const rules = [
+    { match: ["grace/*"], profile: "lean" },
+    { match: ["grace/vendor/*"], profile: "shell-first" },
+  ];
+  const h = fixture(t, "", [], rules);
+  h.model("grace", "vendor/model");
+  assert.equal(h.analytics(), "lean");
+  const report = await h.report();
+  assert.match(report, /off .*override or clamped; model default: high/);
+  assert.match(report, /Instructions +unknown/);
+  assert.match(report, /lean \(model rule\)/);
+  await h.select("shell-first");
+  h.model("other", "unmatched");
+  assert.equal(h.analytics(), "shell-first");
+  assert.match(await h.report(), /shell-first \(manual\)/);
+  await h.select("auto");
+  assert.equal(h.analytics(), "standard");
+  h.model("grace", "nested/id");
+  assert.equal(h.analytics(), "lean");
+  h.restrict(["read", "bash"]);
+  assert.match(await h.report(), /standard \(discovery unavailable/);
+  assert.equal(h.analytics(), "standard");
+  const env = fixture(t, "standard", [], rules);
+  env.model("grace", "nested/id");
+  assert.equal(env.analytics(), "standard");
+});
 
 test("standard and invalid settings add no tool", (t) => {
   for (const value of ["standard", "typo", ""]) {

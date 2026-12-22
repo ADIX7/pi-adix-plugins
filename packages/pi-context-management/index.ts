@@ -109,17 +109,27 @@ export default function contextManagement(pi: ExtensionAPI) {
   const pending = new Map<string, Change[]>();
   const meters = new Map<string, string>();
   function policy(ctx: ExtensionContext) {
-    const model = `${ctx.model?.provider}/${ctx.model?.id}`.replaceAll("/", ":");
+    return resolvePolicy(`${ctx.model?.provider}/${ctx.model?.id}`);
+  }
+  function resolvePolicy(key: string) {
+    const model = key.replaceAll("/", ":");
     const rule = config.rules?.find((r) =>
       r.match.some((pattern) => matchesGlob(model, pattern.replaceAll("/", ":"))),
     );
     const mode = override ?? rule?.mode ?? config.default?.mode ?? "observe";
     return {
       mode,
+      source: override ? "manual" : rule ? "model rule" : "default",
       editable: mode === "review" || mode === "autonomous",
       meter: mode !== "off" && (rule?.meter ?? config.default?.meter ?? true),
     };
   }
+  pi.events.on("adix:query-harness", (event) => {
+    const query = event as { model: string; context: string; meter: string };
+    const { mode, meter, source } = resolvePolicy(query.model);
+    query.context = `${mode} (${source})`;
+    query.meter = meter ? "enabled" : "disabled";
+  });
   function restore(ctx: ExtensionContext) {
     meters.clear();
     pending.clear();

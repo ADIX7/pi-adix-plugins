@@ -68,7 +68,9 @@ export default function modelInstructions(pi: ExtensionAPI) {
     }
   }
   function current(ctx: ExtensionContext) {
-    const model = `${ctx.model?.provider}/${ctx.model?.id}`;
+    return resolveProfile(`${ctx.model?.provider}/${ctx.model?.id}`);
+  }
+  function resolveProfile(model: string) {
     // Provider and model ID form one key; '*' must also match nested model names.
     const rule = config.rules.find((r) =>
       r.match.some((pattern) => matchesGlob(model.replaceAll("/", ":"), pattern.replaceAll("/", ":"))),
@@ -83,10 +85,16 @@ export default function modelInstructions(pi: ExtensionAPI) {
       profile: id,
       version,
       source,
+      origin: override ? "manual" : rule ? "model rule" : "default",
       reason: override ? "manual" : (rule?.match.join(", ") ?? "default"),
       content,
     };
   }
+  pi.events.on("adix:query-harness", (event) => {
+    const query = event as { model: string; instructions: string };
+    const { profile, origin } = resolveProfile(query.model);
+    query.instructions = config.enabled ? `${profile} (${origin})` : "off";
+  });
   const status = (ctx: ExtensionContext) =>
     pi.events.emit("powerbar:update", { id: "model-instructions", text: current(ctx).profile });
   pi.events.emit("powerbar:register-segment", { id: "model-instructions", label: "Instruction profile" });

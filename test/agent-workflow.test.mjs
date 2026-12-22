@@ -59,7 +59,7 @@ function harness(t) {
       pi.tools = names;
     },
     getFlag: () => false,
-    events: { emit() {} },
+    events: { emit() {}, on() {} },
   };
   const run = (name, event = {}) => hooks[name](event, ctx);
   return { dir, sm, ctx, pi, commands, run, notices };
