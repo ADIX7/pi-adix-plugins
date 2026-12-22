@@ -1,7 +1,7 @@
 {
   "name": "@adix7/pi-tool-profiles",
   "description": "Opt-in tool declaration profiles for Pi.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "license": "UNLICENSED",
   "engines": { "node": ">=24" },

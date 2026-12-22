@@ -1,6 +1,6 @@
 {
   "name": "@adix7/pi-session-continuity",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Track whether a Pi session is finished, so unfinished ones can be resumed later.",
   "license": "UNLICENSED",
   "type": "module",
