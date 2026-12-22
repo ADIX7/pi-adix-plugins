@@ -6,16 +6,24 @@ import { promisify } from "node:util";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
-const plugin = join(homedir(), ".pi/agent/npm/adix-subagents-0.91.0");
+const packages = process.env.PI_POLICY_PACKAGES || join(homedir(), ".pi/agent/npm/node_modules/@adix7");
+const plugin = join(packages, "pi-subagents");
+const profiles = join(packages, "pi-tool-profiles");
 const dir = mkdtempSync(join(tmpdir(), "pi-delegate-"));
 const requests = [];
+const leafModels = [];
 let params;
 const server = createServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;
   const data = JSON.parse(body);
   requests.push(data.model);
-  const launch = requests.length === 1;
+  if (!data.tools?.some((t) => t.function?.name === "subagent")) leafModels.push(data.model);
+  const nested =
+    params.agent === "coordinator" &&
+    data.model === "terra" &&
+    requests.filter((m) => m === "terra").length === 1;
+  const launch = requests.length === 1 || nested;
   const wait = params.async && data.messages.at(-1)?.tool_call_id === "launch";
   const call = launch || wait;
   const delta = call
@@ -27,7 +35,13 @@ const server = createServer(async (req, res) => {
             type: "function",
             function: {
               name: wait ? "subagent_wait" : "subagent",
-              arguments: JSON.stringify(wait ? { all: true, timeoutMs: 15000 } : params),
+              arguments: JSON.stringify(
+                wait
+                  ? { all: true, timeoutMs: 15000 }
+                  : nested
+                    ? { agent: "checker", task: "answer briefly", model: "mock/sol", async: false }
+                    : params,
+              ),
             },
           },
         ],
@@ -73,12 +87,18 @@ try {
     join(dir, "agents/checker.md"),
     "---\nname: checker\ndescription: offline check\ntools: read\n---\nAnswer briefly.",
   );
+  writeFileSync(
+    join(dir, "agents/coordinator.md"),
+    "---\nname: coordinator\ndescription: nested fixture\ntools: subagent, read\nallowedAgents: checker\n---\nDelegate to checker.",
+  );
   const args = [
     "--offline",
     "-ne",
     "-nc",
     "-e",
     resolve(import.meta.dirname, "../packages/pi-context-management"),
+    "-e",
+    profiles,
     "-e",
     plugin,
     "--model",
@@ -101,9 +121,12 @@ try {
       ["sol", "terra"],
       1,
     ],
-    [{ ...task, model: "mock/astra", async: true }, ["sol", "sol"], 1],
+    [{ ...task, model: "mock/astra", async: true }, ["sol"], 1],
+    [{ ...task, agent: "coordinator", model: "mock/terra" }, ["terra"], 0],
+    [{ ...task, agent: "coordinator", model: "mock/terra", async: true }, ["terra"], 0],
   ].entries()) {
     requests.length = 0;
+    leafModels.length = 0;
     params = { async: false, ...input };
     const sessionDir = join(dir, `sessions-${i}`);
     const proc = promisify(execFile)("pi", [...args, "--session-dir", sessionDir], {
@@ -120,7 +143,7 @@ try {
       .map((line) => JSON.parse(line));
     const result = rows.find((r) => r.message?.role === "toolResult")?.message;
     assert.deepEqual(
-      requests.slice(1, -1).sort(),
+      leafModels.sort(),
       expected,
       `${requests} ${stderr} ${result?.content?.[0]?.text?.slice(0, 450)}`,
     );

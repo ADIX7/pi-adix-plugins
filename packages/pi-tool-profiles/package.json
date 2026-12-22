@@ -1,12 +1,12 @@
 {
   "name": "@adix7/pi-tool-profiles",
   "description": "Opt-in tool declaration profiles for Pi.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "license": "UNLICENSED",
   "engines": { "node": ">=24" },
   "keywords": ["pi-package"],
-  "files": ["index.ts"],
+  "files": ["index.ts", "delegation-policy.ts", "delegation-registration.ts", "delegation-child.ts"],
   "pi": { "extensions": ["./index.ts"] },
   "peerDependencies": { "@earendil-works/pi-coding-agent": "*" }
 }

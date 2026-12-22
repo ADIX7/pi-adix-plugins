@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, matchesGlob } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { registerDelegationPolicy } from "./delegation-registration.ts";
 
 const discovery = "profile_search";
 const entry = "adix-tool-profile";
@@ -47,8 +48,10 @@ function readConfig(): Config {
           Array.isArray(r.match) &&
           r.match.every((p: unknown) => typeof p === "string"),
       )
-    )
-      throw Error("Invalid rules");
+    ) {
+      console.warn("Invalid rules in tool-profiles.json; ignoring profile rules");
+      return { delegation };
+    }
     return { rules, delegation };
   } catch {
     console.warn("Invalid tool-profiles.json; ignoring overrides");
@@ -63,6 +66,7 @@ function modelKey(ctx: ExtensionContext) {
 export default function toolProfiles(pi: ExtensionAPI) {
   const initial = process.env.PI_TOOL_PROFILE;
   const config = readConfig();
+  const childPolicy = registerDelegationPolicy(pi, config.delegation?.policy);
   const rules = initial ? [] : (config.rules ?? []);
   const progressive = config.delegation?.visibility === "progressive";
   const aware = config.delegation?.guidance === "aware";
@@ -149,7 +153,7 @@ export default function toolProfiles(pi: ExtensionAPI) {
           `Tools          ${toolStatus()}`,
           `Delegation     ${managing && active() ? (delegated ? "controls revealed" : "progressive") : "normal visibility policy"} · ${aware && active() ? "aware" : "original"}`,
           ...(config.delegation?.policy?.sameProvider
-            ? [`Child policy   same provider · ${ceiling} · inherit on violation (configured)`]
+            ? [`Child policy   same provider · ${ceiling} · inherit on violation (${childPolicy()})`]
             : []),
           `Context        ${status.context}`,
           `Meter          ${status.meter}`,

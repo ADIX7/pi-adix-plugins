@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { build } from "../delegation-policy/build.mjs";
-import { decide } from "../delegation-policy/policy.mjs";
+import { fileURLToPath } from "node:url";
+import { createPolicy, decide, validatePolicy } from "../packages/pi-tool-profiles/delegation-policy.ts";
+import profiles from "../packages/pi-tool-profiles/index.ts";
+import child from "../packages/pi-tool-profiles/delegation-child.ts";
 
 const groups = [["luna", "haiku"], ["terra"], ["sol", "sonnet"], ["opus"], ["astra", "fable"]];
 const providers = {
@@ -61,57 +63,154 @@ test("Grace exemption is exact, physical-only and never crosses providers", () =
   }
 });
 
-const npm = join(homedir(), ".pi/agent/npm");
-const upstream = join(npm, "node_modules/pi-subagents");
-test(
-  "pinned upstream launch resolvers: explicit, configured, inherited, nested, suffix and strict scope",
-  { skip: !existsSync(upstream) },
-  async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), "pi-policy-config-"));
-    const root = mkdtempSync(join(npm, "policy-test-"));
-    const old = process.env.PI_CODING_AGENT_DIR;
-    t.after(() => {
-      if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = old;
-      for (const path of [root, dir]) rmSync(path, { recursive: true, force: true });
-    });
-    process.env.PI_CODING_AGENT_DIR = dir;
-    writeFileSync(
-      join(dir, "tool-profiles.json"),
-      JSON.stringify({ delegation: { policy: { providers, sameProvider: true, onViolation: "inherit" } } }),
-    );
-    const dest = join(root, "copy");
-    build(upstream, dest);
-    for (const path of ["bundle/chunk-DSAIDTY3.js", "src/runs/shared/model-resolution.js"]) {
-      const { resolveEffectiveSubagentModel: resolve } = await import(join(dest, path));
-      const notices = [];
-      const scope = [];
-      scope.notifyClamp = (change) => notices.push(change);
-      const launch = (p, requested, configured) =>
-        resolve(requested, configured, get(p), catalog, get(p)?.provider, { scope });
-      assert.equal(launch("sol", "host/astra-1:high"), "host/sol-1:high");
-      assert.equal(notices[0].reason, "capability ceiling");
-      assert.equal(launch("sol", undefined, "host/fable-1"), "host/sol-1");
-      assert.equal(launch("sol", "grace/vendor/qwen"), "host/sol-1");
-      assert.equal(launch("sol", "unavailable"), "host/sol-1");
-      assert.equal(launch("sol", "inherit"), "host/sol-1");
-      assert.equal(launch("new", "host/opus-1"), "host/new");
-      assert.equal(launch("new", "sonnet-1"), "host/sonnet-1");
-      assert.equal(launch("vendor/qwen", "host/luna-1"), "grace/vendor/qwen");
-      assert.equal(launch("vendor/qwen", "grace/vendor/other"), "grace/vendor/other");
-      assert.equal(launch("vendor/other", "grace/vendor/qwen:high"), "grace/vendor/qwen:high");
-      assert.equal(launch("vendor/qwen", "grace/unknown"), "grace/vendor/qwen");
-      const child = launch("astra", "terra-1").split("/")[1];
-      assert.equal(launch(child, "host/sol-1"), "host/terra-1");
-      assert.throws(() => launch("sol-virtual", "sol-1"), /physical parent/);
-      assert.throws(() => launch("absent", "sol-1"), /physical parent/);
-      assert.throws(
-        () =>
-          resolve("astra-1", undefined, get("sol"), catalog, "host", {
-            scope: [{ allow: ["host/luna-1"], enforce: true, strict: true }],
-          }),
-        /outside/,
-      );
+const config = { sameProvider: true, onViolation: "inherit", providers };
+
+test("launch decisions use canonical catalog identities and emit only safe clamp records", () => {
+  const notices = [];
+  const policy = createPolicy(validatePolicy(config), (event) => notices.push(event));
+  const launch = (parent, candidate) => policy({
+    agent: "checker", candidate, parentModel: get(parent), availableModels: catalog,
+  });
+  for (const [parent, request, reason] of [
+    ["sol", "host/astra-1:high", "capability ceiling"],
+    ["sol", "grace/vendor/qwen", "provider isolation"],
+    ["sol", "host/sol-virtual", "virtual target"],
+    ["sol", "secret-that-is-not-a-model", "unknown model"],
+    ["new", "host/opus-1", "capability ceiling"],
+  ]) {
+    assert.deepEqual(launch(parent, request), { action: "inherit" });
+    const notice = notices.at(-1);
+    assert.equal(notice.agent, "checker");
+    assert.equal(notice.actual, get(parent).fullId);
+    assert.equal(notice.requested, reason === "unknown model" ? "unknown" : request.replace(/:high$/, ""));
+    assert.equal(notice.reason, reason);
+  }
+  assert.deepEqual(launch("sol", "inherit"), { action: "inherit" });
+  assert.deepEqual(launch("new", "sonnet-1"), { action: "replace", provider: "host", id: "sonnet-1" });
+  assert.deepEqual(launch("vendor/other", "grace/vendor/qwen:high"), {
+    action: "replace", provider: "grace", id: "vendor/qwen",
+  });
+  const first = launch("astra", "terra-1");
+  assert.equal(first.id, "terra-1");
+  assert.deepEqual(launch(first.id, "host/sol-1"), { action: "inherit" });
+  for (const parent of ["sol-virtual", "absent"]) assert.equal(launch(parent, "sol-1").action, "deny");
+  assert.throws(() => validatePolicy({ ...config, onViolation: "allow" }), /invalid/);
+  assert.throws(() => validatePolicy({ ...config, providers: { host: { tiers: [], fallbackTier: "absent" } } }), /invalid/);
+  assert.throws(() => decide(get("sol"), get("astra"), {
+    host: { fallbackTier: "all", tiers: [{ name: "all", models: ["*"] }, { name: "sol", models: ["sol-*"] }] },
+  }), /Ambiguous/);
+});
+
+function runtime(sessionId) {
+  const hooks = {};
+  const notices = [];
+  const ctx = { sessionManager: { getSessionId: () => sessionId }, ui: { notify: (...args) => notices.push(args) } };
+  const pi = {
+    on(name, fn) { hooks[name] = fn; },
+    registerCommand() {},
+    events: { on() {}, emit: (...args) => notices.push(args) },
+  };
+  return { pi, hooks, ctx, notices, start: () => hooks.session_start?.({}, ctx), stop: () => hooks.session_shutdown?.({}, ctx) };
+}
+
+for (const source of [false, true]) test(`register, restart and dispose via ${source ? "source checkout" : "Pi npm sibling"}`, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-policy-config-"));
+  const packageDir = join(dir, source ? "source" : "npm/node_modules/@adix7/pi-subagents");
+  mkdirSync(packageDir, { recursive: true });
+  const keys = ["PI_CODING_AGENT_DIR", "PI_SUBAGENT_CHILD", "PI_TOOL_PROFILE"];
+  const old = Object.fromEntries(keys.map((name) => [name, process.env[name]]));
+  const state = { policies: new Map(), required: new Map() };
+  globalThis.__adixPolicyFixture = state;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  delete process.env.PI_SUBAGENT_CHILD;
+  delete process.env.PI_TOOL_PROFILE;
+  t.after(() => {
+    for (const name of keys) {
+      if (old[name] === undefined) delete process.env[name];
+      else process.env[name] = old[name];
     }
-  },
-);
+    delete globalThis.__adixPolicyFixture;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const write = (file, content) => writeFileSync(join(packageDir, file), content);
+  write("package.json", JSON.stringify({
+    name: source ? "pi-subagents" : "@adix7/pi-subagents",
+    type: "module",
+    exports: { "./model-policy": "./model-policy.js", "./required-child-extensions": "./required.js" },
+  }));
+  for (const [file, name, key] of [
+    ["model-policy.js", "registerSubagentModelPolicy", "policies"],
+    ["required.js", "registerRequiredChildExtensions", "required"],
+  ]) write(file, `export function ${name}(entry) {
+    const registry = globalThis.__adixPolicyFixture.${key};
+    if (registry.has(entry.sessionId)) throw Error("already registered");
+    registry.set(entry.sessionId, entry);
+    return { dispose() { registry.delete(entry.sessionId); } };
+  }`);
+  writeFileSync(join(dir, "tool-profiles.json"), JSON.stringify({
+    delegation: { policy: { ...config, ...(source ? { subagentsPackage: "source" } : {}) } },
+  }));
+  const parent = runtime("parent");
+  profiles(parent.pi);
+  assert.equal(parent.hooks.tool_call({ toolName: "subagent" }).block, true);
+  await parent.start();
+  assert.equal(parent.hooks.tool_call({ toolName: "subagent" }), undefined);
+  const required = state.required.get("parent");
+  assert.equal(required.requireForAllRunners, true);
+  assert.deepEqual(required.extensions, [{
+    id: "adix-tool-profiles", path: fileURLToPath(new URL("../packages/pi-tool-profiles/delegation-child.ts", import.meta.url)),
+  }]);
+  const call = (sessionId, parent, candidate) => state.policies.get(sessionId).policy({
+    agent: "checker", candidate, parentModel: get(parent), availableModels: catalog,
+  });
+  assert.deepEqual(call("parent", "sol", "host/astra-1"), { action: "inherit" });
+  assert.deepEqual(parent.notices, [["adix:delegation-clamp", {
+    agent: "checker", requested: "host/astra-1", actual: "host/sol-1", reason: "capability ceiling",
+  }]]);
+  await parent.start();
+  assert.equal(state.policies.size, 1);
+  assert.equal(state.required.size, 1);
+
+  process.env.PI_SUBAGENT_CHILD = "1";
+  const ambient = runtime("child");
+  profiles(ambient.pi);
+  await ambient.start();
+  assert.equal(state.policies.has("child"), false);
+  const nested = runtime("child");
+  child(nested.pi);
+  await nested.start();
+  assert.deepEqual(call("child", "terra", "host/sol-1"), { action: "inherit" });
+  assert.equal(state.required.size, 1, "child uses the root launcher snapshot");
+  nested.stop();
+  parent.stop();
+  assert.equal(state.policies.size, 0);
+  assert.equal(state.required.size, 0);
+});
+
+test("an explicitly configured but unavailable fork blocks launches, not unrelated tools", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-policy-unavailable-"));
+  const old = process.env.PI_CODING_AGENT_DIR;
+  const childEnv = process.env.PI_SUBAGENT_CHILD;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  delete process.env.PI_SUBAGENT_CHILD;
+  t.after(() => {
+    if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = old;
+    if (childEnv !== undefined) process.env.PI_SUBAGENT_CHILD = childEnv;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(join(dir, "tool-profiles.json"), JSON.stringify({
+    delegation: { policy: { ...config, subagentsPackage: "missing" } },
+  }));
+  const parent = runtime("parent");
+  profiles(parent.pi);
+  await parent.start();
+  assert.match(parent.notices[0][0], /policy unavailable/);
+  for (const toolName of ["subagent", "subagent_workflow", "subagent_resume"]) {
+    assert.equal(parent.hooks.tool_call({ toolName }).block, true);
+  }
+  assert.equal(parent.hooks.tool_call({ toolName: "read" }), undefined);
+  const nested = runtime("child");
+  child(nested.pi);
+  await assert.rejects(nested.start(), /policy unavailable/);
+});
