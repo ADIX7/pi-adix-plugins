@@ -56,6 +56,7 @@ function startRun() {
     local: true,
     models: new Set<string>(),
     children: [] as Observation[],
+    substitutions: [] as string[],
     status: "Completed",
   };
 }
@@ -79,6 +80,17 @@ const summaryType = "context-run-summary";
 export function registerMeter(pi: ExtensionAPI, metricsFor: (ctx: ExtensionContext) => Metrics) {
   let run: Run | undefined;
   let requestStart: number | undefined;
+  pi.events.on("adix:delegation-clamp", (event) => {
+    const { agent, requested, actual, reason } = event as Record<string, string>;
+    if (
+      ![agent, requested, actual, reason].every(
+        (value) => typeof value === "string" && /^[\w./:@+ -]{1,160}$/.test(value),
+      )
+    )
+      return;
+    pi.appendEntry("delegation-clamp", { agent, requested, actual, reason });
+    run?.substitutions.push(`  ↳ ${agent}: ${requested} → ${actual} (${reason})`);
+  });
   observeDelegation(
     pi,
     (rows) => {
@@ -144,7 +156,9 @@ export function registerMeter(pi: ExtensionAPI, metricsFor: (ctx: ExtensionConte
     if (usage) fields.push(usage);
     const children = breakdown(finished.children, duration, metricsFor(ctx).output);
     pi.appendEntry(summaryType, {
-      text: [heading, [...counts, ...fields].join(" · "), children].filter(Boolean).join("\n"),
+      text: [heading, [...counts, ...fields].join(" · "), children, ...finished.substitutions]
+        .filter(Boolean)
+        .join("\n"),
     });
   });
   return {

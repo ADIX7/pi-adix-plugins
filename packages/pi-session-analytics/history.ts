@@ -307,6 +307,11 @@ export function parse(lines: string[], path: string): Report {
       if (Number.isSafeInteger(overlap) && overlap >= 0 && overlap <= counts.cacheRead)
         state.cacheEstimate = { model, before: counts.cacheRead, overlap };
     }
+    if (e.type === "custom" && e.customType === "delegation-clamp") {
+      const c = create(state.sample).counts;
+      c.substitutions = 1;
+      c[`clamp:${clean(e.data?.requested)} → ${clean(e.data?.actual)} (${clean(e.data?.reason)})`] = 1;
+    }
     if (e.type === "custom" && e.customType === "context-delegation" && Array.isArray(e.data?.rows)) {
       // Parent-side observations only. Never roll these into billed usage or child-log totals.
       const c = create(state.sample).counts;

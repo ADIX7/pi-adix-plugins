@@ -25,7 +25,11 @@ const controls = new Set([
 ]);
 interface Config {
   rules?: Rule[];
-  delegation?: { visibility?: "standard" | "progressive"; guidance?: "original" | "aware" };
+  delegation?: {
+    visibility?: "standard" | "progressive";
+    guidance?: "original" | "aware";
+    policy?: { sameProvider?: boolean };
+  };
 }
 function readConfig(): Config {
   const path = join(getAgentDir(), "tool-profiles.json");
@@ -134,6 +138,9 @@ export default function toolProfiles(pi: ExtensionAPI) {
           `Instructions   ${status.instructions}`,
           `Tools          ${toolStatus()}`,
           `Delegation     ${managing && active() ? (delegated ? "controls revealed" : "progressive") : "normal visibility policy"} · ${aware && active() ? "aware" : "original"}`,
+          ...(config.delegation?.policy?.sameProvider
+            ? ["Child policy   same provider · tier ceiling · inherit on violation (configured)"]
+            : []),
           `Context        ${status.context}`,
           `Meter          ${status.meter}`,
           `Compaction     ${settings.compaction?.enabled === false ? "disabled" : "native enabled"}`,

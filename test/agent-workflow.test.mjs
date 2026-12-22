@@ -330,6 +330,12 @@ test("delegation receipts count parallel results once, independently of parent u
   }));
   const receipt = { runId: "r1", results, sessionId: sm.getSessionId(), summary: "private output" };
   begin();
+  pi.events.emit("adix:delegation-clamp", {
+    agent: "scout",
+    requested: "host/astra",
+    actual: "host/sol",
+    reason: "capability ceiling",
+  });
   const assistant = reply(500, { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 }, "toolUse");
   sm.appendMessage({
     ...assistant,
@@ -354,6 +360,7 @@ test("delegation receipts count parallel results once, independently of parent u
   run("agent_settled", {});
   const text = summaries()[0].data.text;
   assert.match(text, /out 10/);
+  assert.match(text, /scout: host\/astra → host\/sol \(capability ceiling\)/);
   assert.match(text, /2 subagent results · 4 requests · out 40 · 4.0s combined/);
   assert.match(text, /scout · grace\/demo · failed/);
   run("session_start", { reason: "resume" });
@@ -370,6 +377,8 @@ test("delegation receipts count parallel results once, independently of parent u
   assert.equal(c.output, 10);
   assert.equal(c["child:output"], 40);
   assert.equal(c["child:failed"], 1);
+  assert.equal(c.substitutions, 1);
+  assert.match(render(samples, "delegation").join(" "), /host\/astra → host\/sol/);
   assert.equal(c.parallelBatches, 1);
   assert.equal(c.forkRequests, 1);
   assert.equal(c.handoffChars, 11);

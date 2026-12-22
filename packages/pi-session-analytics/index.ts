@@ -171,6 +171,9 @@ export function render(samples: Sample[], view: string) {
       `Requested parallel batches ${fmt(c.parallelBatches)} · explicit forks ${fmt(c.forkRequests)} · task/result chars ${fmt(c.handoffChars)}/${fmt(c.childResultChars)}`,
       `Combined child ms ${metric("ms")} · median prompt elapsed ${fmt(c.medianSeconds)}s (not additive)`,
     );
+    lines.push(`Model substitutions: ${fmt(c.substitutions)}`);
+    for (const [key, n] of Object.entries(c))
+      if (key.startsWith("clamp:")) lines.push(`${key.slice(6)} · ${fmt(n)}`);
   } else if (view === "ratings") {
     lines.push(...["good", "partial", "failed"].map((r) => `${r}: ${fmt(c[`rating:${r}`])}`));
   } else {
