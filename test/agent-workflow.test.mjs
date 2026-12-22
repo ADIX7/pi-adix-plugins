@@ -7,6 +7,7 @@ import { createJiti } from "jiti";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import instructions from "../packages/pi-model-instructions/index.ts";
 import management from "../packages/pi-context-management/index.ts";
+import { duration } from "../packages/pi-context-management/meter.ts";
 import { parse, scan } from "../packages/pi-session-analytics/history.ts";
 import analytics, { filter, summarize, render } from "../packages/pi-session-analytics/index.ts";
 
@@ -49,6 +50,9 @@ function harness(t) {
       commands[k] = (args) => v.handler(args, ctx);
     },
     appendEntry: (k, v) => sm.appendCustomEntry(k, v),
+    registerEntryRenderer: (_, render) => {
+      pi.renderEntry = render;
+    },
     registerTool: (d) => {
       pi.tool = d;
     },
@@ -176,6 +180,129 @@ test("profile list describes every profile without changing prompt text or selec
   assert.doesNotMatch(notices.at(-1), /\(active\)/);
 });
 
+function meterHarness(t, config = {}) {
+  const h = harness(t);
+  const { pi, ctx, sm, run, dir } = h;
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  ctx.mode = "tui";
+  writeFileSync(join(dir, "context-management.json"), JSON.stringify(config));
+  management(pi);
+  run("session_start");
+  const begin = () => run("before_agent_start", { systemPromptOptions: { selectedTools: [] } });
+  const reply = (ms, usage, stopReason = "stop", model = "physical") => {
+    run("turn_start");
+    now += ms;
+    const message = { role: "assistant", provider: "grace", model, thinkingLevel: "high", usage, stopReason };
+    run("message_end", { message });
+    return message;
+  };
+  const summaries = () => sm.getBranch().filter((e) => e.customType === "context-run-summary");
+  return {
+    ...h,
+    begin,
+    reply,
+    summaries,
+    advance(ms) {
+      now += ms;
+    },
+  };
+}
+
+test("TUI summary counts the final answer once, weights cache and excludes tool time from throughput", (t) => {
+  const { run, pi, begin, reply, advance, summaries, sm } = meterHarness(t);
+  begin();
+  const message = reply(
+    1000,
+    { input: 10, cacheRead: 90, cacheWrite: 0, output: 50, reasoning: 20 },
+    "toolUse",
+  );
+  advance(5000);
+  const toolResults = ["one", "two"].map((toolCallId) => ({
+    role: "toolResult",
+    toolCallId,
+    content: text("result"),
+  }));
+  for (const result of toolResults) run("tool_execution_end", result);
+  run("tool_execution_end", { parentToolCallId: "two" });
+  const { entries } = run("turn_end", { message, outcome: "completed", toolResults, entries: [] });
+  assert.equal(entries.length, 1);
+  const meter = entries[0];
+  assert.equal(meter.data.call, "two");
+  assert.match(meter.data.text, /cache 90% .*6.0s .*out 50 .*50.0 tok\/s/);
+  sm.appendCustomEntry(meter.customType, meter.data);
+  assert.equal(summaries().length, 0);
+  reply(2000, { input: 200, cacheRead: 0, cacheWrite: 0, output: 100 });
+  run("agent_settled", { aborted: false });
+  run("agent_settled", { aborted: false });
+  assert.equal(summaries().length, 1);
+  const [summary] = summaries();
+  assert.match(summary.data.text, /Completed in 8.0s · grace\/physical · high/);
+  assert.match(summary.data.text, /2 requests · 2 tools · out 150 · 50.0 tok\/s avg · cache 30%/);
+  assert.equal(sm.buildSessionProjection().entries.flatMap((e) => e.messages).length, 0);
+  run("session_tree");
+  run("session_start", { reason: "resume" });
+  const theme = { fg: (_, s) => s };
+  const rendered = pi.renderEntry(summaries()[0], {}, theme).render(40).join("\n");
+  assert.match(rendered, /Completed in 8.0s/);
+  const replay = run("context_with_system", { messages: toolResults }).messages;
+  assert.equal(replay[0].content.length, 1);
+  assert.equal(replay[1].content.at(-1).text, meter.data.text);
+});
+
+test("tool-free requests, failed retries, aborts and model switches stay visible without a model meter", (t) => {
+  const { run, ctx, begin, reply, summaries } = meterHarness(t, { default: { meter: false } });
+  ctx.getContextUsage = () => undefined;
+  begin();
+  reply(250, undefined, "error");
+  run("agent_settled", {});
+  assert.match(summaries()[0].data.text, /Failed in 250ms/);
+  begin();
+  reply(500, undefined, "error", "first");
+  begin();
+  reply(1000, { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }, "stop", "second");
+  run("agent_settled", {});
+  const summary = summaries()[1].data.text;
+  assert.match(summary, /Completed in 1.5s .*first .*second .*\n2 requests/);
+  assert.doesNotMatch(summary, /NaN|Infinity|cache|out |tok\/s/);
+  begin();
+  run("agent_settled", { aborted: true });
+  assert.match(summaries()[2].data.text, /Aborted in/);
+  for (const mode of ["rpc", "print", "json"]) {
+    ctx.mode = mode;
+    begin();
+    reply(1000, undefined);
+    run("agent_settled", {});
+  }
+  assert.equal(summaries().length, 3);
+});
+
+test("explicit budgets are informational; per-model fields and time units", (t) => {
+  const { run, begin, reply, summaries, ctx } = meterHarness(t, {
+    rules: [{ match: ["grace/*"], mode: "review", output: false, throughput: false }],
+  });
+  for (const [key, value] of Object.entries({ PI_METER_SECONDS: "300", PI_METER_OUTPUT_TOKENS: "32000" })) {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (old === undefined) delete process.env[key];
+      else process.env[key] = old;
+    });
+  }
+  const usage = { input: 10, cacheRead: 0, cacheWrite: 0, output: 8200 };
+  begin();
+  reply(134000, usage);
+  run("agent_settled", {});
+  assert.match(summaries()[0].data.text, /2m14s\/5m0s/);
+  assert.doesNotMatch(summaries()[0].data.text, /out |tok\/s/);
+  ctx.model = { provider: "other", id: "other" };
+  begin();
+  reply(301000, usage);
+  run("agent_settled", {});
+  assert.match(summaries()[1].data.text, /out 8200\/32k/);
+  assert.equal(duration(3600100), "1h0m0s");
+});
+
 function contextHarness(t) {
   const h = harness(t);
   const { pi, run, ctx, sm } = h;
@@ -209,6 +336,30 @@ function contextHarness(t) {
     sm.buildSessionProjection().entries.find((e) => e.sourceEntry.id === id).messages[0].content[0].text;
   return { ...h, call, id, user, read, finish };
 }
+
+test("meter replay preserves old stamps across reused call IDs and repeated projection", (t) => {
+  const { sm, run } = contextHarness(t);
+  for (const timestamp of [1, 2])
+    sm.appendCustomEntry("context-meter", { call: "same", timestamp, text: `meter ${timestamp}` });
+  sm.appendCustomEntry("context-meter", { call: "legacy", text: "old" });
+  run("session_tree");
+  const messages = [1, 2, 3].map((timestamp) => ({
+    role: "toolResult",
+    toolCallId: timestamp === 3 ? "legacy" : "same",
+    timestamp,
+    content: text("result"),
+  }));
+  run("context_with_system", { messages });
+  run("context_with_system", { messages });
+  assert.deepEqual(
+    messages.map((m) => m.content.map((b) => b.text)),
+    [
+      ["result", "meter 1"],
+      ["result", "meter 2"],
+      ["result", "old"],
+    ],
+  );
+});
 
 test("context management guides invalid IDs back to inspect and rejects duplicate targets", async (t) => {
   const { call, commands, id, read, finish } = contextHarness(t);
@@ -253,7 +404,7 @@ test("native context projection shortens, recalls, restores, protects users and 
   assert.match(read(), /archive/);
   sm.appendContextEdit(id, { content: "other extension" });
   await assert.rejects(call({ action: "recall", id }), /ineligible/);
-  const messages = [{ role: "toolResult", toolCallId: "call", content: text("receipt") }];
+  const messages = [{ role: "toolResult", toolCallId: "call", timestamp: 1, content: text("receipt") }];
   assert.match(run("context_with_system", { messages }).messages[0].content.at(-1).text, /ctx ~2500/);
 });
 

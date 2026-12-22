@@ -10,12 +10,17 @@ import {
   type ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
+import { cacheUsage, registerMeter, type Metrics } from "./meter.ts";
+
 const tool = "context_manage";
+// Some providers recycle call IDs. Preserve the original stamp on earlier results.
+const meterKey = (call: string, timestamp?: number) => (timestamp == null ? call : `${timestamp}:${call}`);
 const modes = ["off", "observe", "review", "autonomous"] as const;
 type Mode = (typeof modes)[number];
+type Options = { meter?: boolean } & Partial<Metrics>;
 interface Config {
-  default?: { mode?: Mode; meter?: boolean };
-  rules?: { match: string[]; mode: Mode; meter?: boolean }[];
+  default?: Options & { mode?: Mode };
+  rules?: (Options & { match: string[]; mode: Mode })[];
 }
 const parameters = Type.Object({
   action: StringEnum(["inspect", "recall", "archive", "shorten", "restore"] as const),
@@ -54,14 +59,6 @@ export function eligible(entries: ProjectedSessionEntry[]) {
 
 type Change = { id: string; before: string; after: string; action: string };
 const response = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
-
-function cacheUsage(usage?: { input: number; cacheRead: number; cacheWrite: number }) {
-  if (!usage) return;
-  const { input, cacheRead, cacheWrite } = usage;
-  const total = input + cacheRead + cacheWrite;
-  if (!Number.isFinite(total) || total <= 0 || Math.min(input, cacheRead, cacheWrite) < 0) return;
-  return { input: total, read: cacheRead, share: `${Math.round((100 * cacheRead) / total)}%` };
-}
 
 // Estimate against the retained projection, including non-editable messages between targets.
 // The latest assistant's usage covers its input, not that assistant or subsequent tool results.
@@ -105,7 +102,7 @@ function batchEstimate(measurement: ReturnType<typeof measure>, changes: Change[
 export default function contextManagement(pi: ExtensionAPI) {
   let config: Config = {};
   let override: Mode | undefined;
-  let start = Date.now();
+  const resourceMeter = registerMeter(pi, policy);
   const pending = new Map<string, Change[]>();
   const meters = new Map<string, string>();
   function policy(ctx: ExtensionContext) {
@@ -122,21 +119,28 @@ export default function contextManagement(pi: ExtensionAPI) {
       source: override ? "manual" : rule ? "model rule" : "default",
       editable: mode === "review" || mode === "autonomous",
       meter: mode !== "off" && (rule?.meter ?? config.default?.meter ?? true),
+      output: rule?.output ?? config.default?.output ?? true,
+      throughput:
+        rule?.throughput ??
+        config.default?.throughput ??
+        /^(grace|grace_direct|grace_direct_small)\//.test(key),
     };
   }
   pi.events.on("adix:query-harness", (event) => {
     const query = event as { model: string; context: string; meter: string };
-    const { mode, meter, source } = resolvePolicy(query.model);
+    const { mode, meter, source, output, throughput } = resolvePolicy(query.model);
     query.context = `${mode} (${source})`;
-    query.meter = meter ? "enabled" : "disabled";
+    const fields = [output && "output", throughput && "local rate"].filter(Boolean);
+    query.meter = `${meter ? "enabled" : "disabled"} · TUI summary on${fields.length ? ` · ${fields.join(", ")}` : ""}`;
   });
   function restore(ctx: ExtensionContext) {
+    resourceMeter.reset();
     meters.clear();
     pending.clear();
     for (const e of ctx.sessionManager.getBranch()) {
       if (e.type !== "custom" || e.customType !== "context-meter") continue;
-      const data = e.data as { call: string; text: string };
-      meters.set(data.call, data.text);
+      const data = e.data as { call: string; timestamp?: number; text: string };
+      meters.set(meterKey(data.call, data.timestamp), data.text);
     }
   }
   pi.on("session_start", (_, ctx) => {
@@ -164,7 +168,7 @@ export default function contextManagement(pi: ExtensionAPI) {
   });
   pi.on("session_tree", (_, ctx) => restore(ctx));
   pi.on("before_agent_start", (event, ctx) => {
-    start = Date.now();
+    resourceMeter.begin();
     const { mode, meter, editable } = policy(ctx);
     pi.events.emit("adix:context-policy", { mode, meter });
     if (!editable) {
@@ -274,7 +278,10 @@ export default function contextManagement(pi: ExtensionAPI) {
       return response(`Queued ${changes.length} changes for completed turn.`);
     },
   });
-  pi.on("turn_start", () => pending.clear());
+  pi.on("turn_start", () => {
+    pending.clear();
+    resourceMeter.startRequest();
+  });
   pi.on("turn_end", (event, ctx) => {
     if (event.outcome !== "completed" || !event.toolResults.length) return;
     const entries = [...event.entries];
@@ -302,13 +309,14 @@ export default function contextManagement(pi: ExtensionAPI) {
       }
     }
     pending.clear();
-    const usage = ctx.getContextUsage();
-    if (policyNow.meter && usage?.tokens != null && event.message.role === "assistant") {
-      const call = event.toolResults.at(-1)!.toolCallId;
-      const share = cacheUsage(event.message.usage)?.share ?? "unknown";
-      const text = `[ctx ~${usage.tokens}/${usage.contextWindow} | cache ${share} | ${Math.round((Date.now() - start) / 1000)}s]`;
-      meters.set(call, text);
-      entries.push({ type: "custom", customType: "context-meter", data: { call, text } });
+    const text =
+      policyNow.meter && event.message.role === "assistant"
+        ? resourceMeter.stamp(ctx, cacheUsage(event.message.usage)?.share)
+        : undefined;
+    if (text) {
+      const { toolCallId: call, timestamp } = event.toolResults.at(-1)!;
+      meters.set(meterKey(call, timestamp), text);
+      entries.push({ type: "custom", customType: "context-meter", data: { call, timestamp, text } });
     }
     if (entries.length !== event.entries.length) return { entries };
   });
@@ -317,8 +325,13 @@ export default function contextManagement(pi: ExtensionAPI) {
     if (!policy(ctx).meter || !meters.size) return;
     for (const msg of messages) {
       if (msg.role !== "toolResult") continue;
-      const text = meters.get(msg.toolCallId);
-      if (text && !msg.content.some((b) => b.type === "text" && b.text.startsWith("[context_manage ")))
+      const text = meters.get(meterKey(msg.toolCallId, msg.timestamp)) ?? meters.get(msg.toolCallId);
+      if (
+        text &&
+        !msg.content.some(
+          (b) => b.type === "text" && (b.text === text || b.text.startsWith("[context_manage ")),
+        )
+      )
         msg.content.push({ type: "text", text });
     }
     return { messages };

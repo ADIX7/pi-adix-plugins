@@ -123,7 +123,8 @@ try {
       assert.equal(s.meter, "true");
       assert.equal(s.profile.split("@")[0], instructionProfile);
     }
-    assert.doesNotMatch(JSON.stringify(requests), /analytics-harness|analytics-outcome/);
+    assert.doesNotMatch(JSON.stringify(requests), /analytics-harness|analytics-outcome|context-run-summary/);
+    assert(!lines.some((line) => line.includes('"customType":"context-run-summary"')));
     assert.equal(responses[0].counts.initialTools, requests[0].tools.length);
     return responses;
   }
@@ -152,7 +153,8 @@ try {
   const memory = await run();
   assert.equal(requests.length, 6);
   assert(id, JSON.stringify(requests[2].messages.at(-1)));
-  assert.match(JSON.stringify(requests[1].messages.at(-1)), /ctx ~/);
+  assert.match(JSON.stringify(requests[1].messages.at(-1)), /ctx ~.*out 10\]/);
+  assert.match(JSON.stringify(requests[2].messages.at(-1)), /out 20\]/);
   assert.match(JSON.stringify(requests[3].messages.at(-1)), /Preview only.*affected suffix/);
   assert(JSON.stringify(requests[3].messages).includes(marker));
   assert(!JSON.stringify(requests[4].messages).includes(marker));
