@@ -65,6 +65,7 @@ try {
     "session-analytics",
     "tool-profiles",
   ].flatMap((n) => ["-e", resolve(import.meta.dirname, `../packages/pi-${n}`)]);
+  let instructionProfile = "test";
   let profile = "standard",
     runId = 0,
     resume = false;
@@ -80,7 +81,7 @@ try {
         sessionDir,
         ...(resume ? ["--continue"] : []),
         "-ne",
-        "-nc",
+        ...(instructionProfile === "test" ? ["-nc"] : []),
         ...extensions,
         "--tools",
         "read,bash,edit,write,grep,find,ls,context_manage,profile_search",
@@ -113,7 +114,7 @@ try {
       assert.equal(s.selected, "mock/test");
       assert.equal(s.context, "autonomous");
       assert.equal(s.meter, "true");
-      assert.match(s.profile, /^test@/);
+      assert.equal(s.profile.split("@")[0], instructionProfile);
     }
     assert.doesNotMatch(JSON.stringify(requests), /analytics-harness|analytics-outcome/);
     assert.equal(responses[0].counts.initialTools, requests[0].tools.length);
@@ -175,6 +176,48 @@ try {
   const strict = await run("--plan-strict");
   assert.equal(strict[0].loadout, "standard");
   assert(!names(0).includes("profile_search") && names(0).includes("ls"));
+  // Paired prompt trial: fixed tools and project rules, only the optional section changes.
+  profile = "standard";
+  const profiles = {
+    balanced: {
+      instructions: [
+        "Prefer simple solutions consistent with the project. Verify the requested behavior, not just compilation.",
+      ],
+    },
+    outcome: { instructions: ["Follow project conventions. Verify the requested behavior."] },
+  };
+  await writeFile(join(dir, "AGENTS.md"), "Use jj noninteractively. Manage links only with Alma.");
+  const snapshots = [];
+  const prompts = [];
+  for (instructionProfile of ["balanced", "outcome"]) {
+    await save("model-instructions.json", { defaultProfile: instructionProfile, profiles });
+    calls = [
+      () => ["edit", { path: "test.txt", edits: [{ oldText: "not present", newText: "changed" }] }],
+      () => ["read", { path: "missing.txt" }],
+    ];
+    const [reply] = await run();
+    snapshots.push(reply);
+    const prompt = JSON.stringify(requests[0].messages);
+    assert.match(prompt, /Use jj noninteractively. Manage links only with Alma/);
+    const instruction = profiles[instructionProfile].instructions[0];
+    assert(prompt.includes(instruction));
+    prompts.push(prompt.replace(instruction, "<trial>"));
+    assert.match(JSON.stringify(requests[1].messages.at(-1)), /Could not find/);
+    assert.match(JSON.stringify(requests[2].messages.at(-1)), /ENOENT|not found/i);
+    assert.equal(await readFile(join(dir, "test.txt"), "utf8"), marker);
+  }
+  const [balanced, outcome] = snapshots;
+  assert.equal(prompts[0], prompts[1], "Only optional model guidance may differ");
+  assert.equal(balanced.schema, outcome.schema);
+  assert(balanced.counts["section:project_context"] > 0);
+  assert.equal(balanced.counts.descriptionChars, outcome.counts.descriptionChars);
+  const delta = balanced.counts.initialPrompt - outcome.counts.initialPrompt;
+  assert(delta > 0);
+  assert.equal(
+    delta,
+    balanced.counts["section:model_instructions"] - outcome.counts["section:model_instructions"],
+  );
+  console.log(`Balanced → outcome: ${delta} fewer prompt characters, identical tool schema`);
   console.log("Pi CLI: planning, feedback, instructions, meter, archive, restore and discovery passed");
 } finally {
   server.close();

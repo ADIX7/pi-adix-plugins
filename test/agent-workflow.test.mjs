@@ -241,6 +241,8 @@ test("analytics snapshots are private, stable per prompt and follow loadout chan
     {
       role: "system",
       content: "private prompt",
+      timestamp: 1,
+      sections: { skills: "private skill", plan_mode: "active", private_extension: "private note" },
       toolsAdded: [{ name: "read", description: "private schema", parameters: {} }],
     },
   ];
@@ -258,7 +260,13 @@ test("analytics snapshots are private, stable per prompt and follow loadout chan
     thinkingLevel: "high",
     content: [],
   });
-  messages.push({ role: "system", content: "", toolsRemoved: [{ name: "read" }] });
+  messages.push({
+    role: "system",
+    timestamp: 2,
+    content: "",
+    sections: { skills: "new", plan_mode: null },
+    toolsRemoved: [{ name: "read" }],
+  });
   snapshot();
   sm.appendMessage({ role: "assistant", provider: "physical", model: "two", content: [] });
   await commands.outcome("pass");
@@ -289,7 +297,21 @@ test("analytics snapshots are private, stable per prompt and follow loadout chan
   assert.notEqual(replies[0].schema, replies[1].schema);
   assert.equal(replies[0].level, "high");
   assert.equal(replies[1].level, "medium");
-  assert.equal(summarize(samples).snapshots, 2);
+  const totals = summarize(samples);
+  assert.equal(totals.snapshots, 2);
+  assert.equal(totals.breakdowns, 2);
+  assert.equal(totals["section:skills"], "private skill".length + 3);
+  assert.equal(totals["section:plan_mode"], 6);
+  assert.equal(totals.descriptionChars, "private schema".length);
+  assert.equal(
+    Object.entries(totals)
+      .filter(([k]) => k.startsWith("section:"))
+      .reduce((n, [, v]) => n + v, 0),
+    totals.initialPrompt,
+  );
+  const legacy = { ...replies[0], counts: { snapshots: 1, initialPrompt: 20 } };
+  assert.match(render([...samples, legacy], "overhead").join(" "), /2 detailed snapshots.*skills 8/);
+  assert.match(render([legacy], "overhead").join(" "), /breakdown unavailable/);
   assert.equal(summarize(filter(samples, ["model=two"]))["outcome:pass"], 1);
   assert.equal(summarize(samples)["rating:partial"], 1);
   assert.match(render(samples, "usage").join(" "), /unknown \(incomplete\)/);

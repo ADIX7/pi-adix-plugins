@@ -2,6 +2,21 @@ import { readdir, readFile, stat, mkdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 
+// Persist only counts for known sections, never arbitrary extension keys or section bodies.
+export const promptSections = [
+  "preamble",
+  "tools",
+  "rules",
+  "docs",
+  "project_context",
+  "skills",
+  "model",
+  "cwd",
+  "model_instructions",
+  "plan_mode",
+  "plan_reminder",
+] as const;
+
 interface Harness {
   harness: string;
   selected: string;
@@ -163,13 +178,26 @@ export function parse(lines: string[], path: string): Report {
         task: clean(d.task),
       };
       state.level = clean(d.level);
-      if (d.initial)
+      if (d.initial) {
         state.initial = {
           snapshots: 1,
           initialPrompt: Number(d.promptChars) || 0,
           initialSchema: Number(d.schemaChars) || 0,
           initialTools: Number(d.tools) || 0,
         };
+        // Older v1 snapshots have totals but no breakdown. Don't average them as zeroes.
+        if (d.sections && Number.isSafeInteger(d.descriptionChars)) {
+          state.initial.breakdowns = 1;
+          state.initial.descriptionChars = d.descriptionChars;
+          let other = state.initial.initialPrompt;
+          for (const name of promptSections) {
+            const count = Number(d.sections[name]) || 0;
+            state.initial[`section:${name}`] = count;
+            other -= count;
+          }
+          state.initial["section:other"] = Math.max(0, other);
+        }
+      }
       continue;
     }
     if (e.type === "model_change") state.model = clean(`${e.provider}/${e.modelId}`);

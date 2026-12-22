@@ -12,6 +12,12 @@ Scans agent sessions, teams and current session directory, including all branche
 
 Overhead separates initial per-prompt snapshots from recorded section/schema updates (characters), not full repeated inputs. Usage uses provider-reported fields; absent usage and missing or zero pricing are treated as incomplete, not proof of free inference. Checks are shell keyword matches, not proof of successful verification. Plan attempts only track edit/write tools, not shell behavior. Native edits include recovery; context-management savings estimate characters/4 and aren't billing discounts. Untagged sessions show `untracked`. Compare matched workloads, not raw model rankings.
 
+## Auditing prompts
+
+`/analytics overhead profile=balanced` shows mean initial character counts after replaying section patches. The tools section is the in-prompt tool list; tool descriptions are counted separately **within** the serialized schema size. `model_instructions`, `plan_mode` and `plan_reminder` are named extension contributions. Skills and project context have separate counters. Unstructured content, separators and unrecognized sections go into `other`; the breakdown does not store section bodies or arbitrary section names. Earlier snapshots contribute to totals but not breakdown means. A zero means absent in the measured snapshots; no detailed snapshots means unavailable. Counts are UTF-16 code units, not tokens, costs or guarantees about the final provider payload.
+
+To isolate guidance changes, compare fresh sessions with the same model, effort, task, plan state and schema hash. Select a configured trial with `/model-instructions use <profile>` and restore the automatic rule with `/model-instructions auto`. Check `/analytics harness` before comparing `/analytics overhead profile=… schema=…`. Treat tool discovery as a separate experiment. The offline `test/workflow-smoke.mjs` fixture checks a paired guidance change, unchanged project instructions and tool declarations, and error feedback; it does not evaluate model quality.
+
 ## Comparing harnesses
 
 Launch a fresh session for each arm, e.g. `PI_ANALYTICS_EXPERIMENT=A PI_ANALYTICS_TASK=T01 PI_ANALYTICS_LOADOUT=standard pi`. Tags are optional, non-sensitive IDs (1–48 ASCII letters, digits, `.`, `_`, `-`). The loadout tag labels an experiment; it does not change tools. Do not use private text or paths. Use distinct IDs for revisions/repeats as needed.

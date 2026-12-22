@@ -1,9 +1,9 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, getCurrentTools, getSystemMessageText } from "@earendil-works/pi-ai";
 import { getAgentDir, VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { parse, scan, type Sample } from "./history.ts";
+import { parse, promptSections, scan, type Sample } from "./history.ts";
 
 const views = [
   "overview",
@@ -130,6 +130,17 @@ export function render(samples: Sample[], view: string) {
   } else if (view === "overhead") {
     lines.push(
       `Initial per prompt (${fmt(c.snapshots)} snapshots): ${c.snapshots ? `${fmt(c.initialPrompt / c.snapshots)} prompt chars · ${fmt(c.initialTools / c.snapshots)} tools · ${fmt(c.initialSchema / c.snapshots)} schema chars` : "unknown"}`,
+    );
+    if (c.breakdowns) {
+      const sections = [...promptSections, "other"].map(
+        (name) => `${name} ${fmt(c[`section:${name}`] / c.breakdowns)}`,
+      );
+      lines.push(
+        `Mean initial section chars (${fmt(c.breakdowns)} detailed snapshots): ${sections.join(" · ")}`,
+        `Mean tool description chars (within schema): ${fmt(c.descriptionChars / c.breakdowns)}`,
+      );
+    } else lines.push("Initial section and description breakdown unavailable");
+    lines.push(
       `System section updates ${fmt(c.systemChars)} chars (profile ${fmt(c.profileChars)})`,
       `${fmt(c.declaredTools)} tool declarations · ${fmt(c.toolSchemaChars)} schema chars`,
       `${fmt(c.reminders)} legacy reminders · ${fmt(c.reminderChars)} chars · ${fmt(c.meterChars)} meter chars`,
@@ -209,12 +220,19 @@ function recordHarness(pi: ExtensionAPI) {
     };
     const fingerprint = JSON.stringify(data);
     if (previous === fingerprint) return;
+    const system = getCurrentSystemMessage(messages);
     pi.appendEntry("analytics-harness", {
       ...data,
       initial: !previous,
       tools: tools.length,
       schemaChars: schema.length,
-      promptChars: getCurrentSystemPrompt(messages).length,
+      promptChars: system ? getSystemMessageText(system).length : 0,
+      sections: previous
+        ? undefined
+        : Object.fromEntries(promptSections.map((name) => [name, system?.sections?.[name]?.length ?? 0])),
+      descriptionChars: previous
+        ? undefined
+        : tools.reduce((n, tool) => n + (tool.description?.length ?? 0), 0),
     });
     previous = fingerprint;
   });
