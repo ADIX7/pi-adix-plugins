@@ -8,7 +8,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import instructions from "../packages/pi-model-instructions/index.ts";
 import management from "../packages/pi-context-management/index.ts";
 import { parse, scan } from "../packages/pi-session-analytics/history.ts";
-import { filter, summarize, render } from "../packages/pi-session-analytics/index.ts";
+import analytics, { filter, summarize, render } from "../packages/pi-session-analytics/index.ts";
 
 const plan = await createJiti(import.meta.url).import("../packages/pi-plan-custom/index.ts", {
   default: true,
@@ -226,6 +226,141 @@ test("review denial and headless mode leave history unchanged", async (t) => {
     finish();
     assert.equal(read().length, 1500);
   }
+});
+
+test("analytics snapshots are private, stable per prompt and follow loadout changes", async (t) => {
+  const { ctx, pi, sm, commands, run } = harness(t);
+  ctx.thinkingLevel = "medium";
+  ctx.isIdle = () => true;
+  pi.events.on = (name, fn) => {
+    assert.equal(name, "adix:context-policy");
+    fn({ mode: "review", meter: false });
+  };
+  analytics(pi);
+  const messages = [
+    {
+      role: "system",
+      content: "private prompt",
+      toolsAdded: [{ name: "read", description: "private schema", parameters: {} }],
+    },
+  ];
+  const before = structuredClone(messages);
+  const snapshot = () => run("context_with_system", { messages });
+  run("before_agent_start");
+  sm.appendMessage({ role: "user", content: text("private request") });
+  assert.equal(snapshot(), undefined);
+  snapshot();
+  assert.deepEqual(messages, before);
+  sm.appendMessage({
+    role: "assistant",
+    provider: "physical",
+    model: "one",
+    thinkingLevel: "high",
+    content: [],
+  });
+  messages.push({ role: "system", content: "", toolsRemoved: [{ name: "read" }] });
+  snapshot();
+  sm.appendMessage({ role: "assistant", provider: "physical", model: "two", content: [] });
+  await commands.outcome("pass");
+  await commands.rate("partial private reason");
+  run("before_agent_start");
+  sm.appendMessage({ role: "user", content: text("again") });
+  snapshot();
+  sm.appendMessage({ role: "assistant", content: [] });
+  const rows = sm.getBranch();
+  const stamps = rows.filter((e) => e.customType === "analytics-harness");
+  assert.deepEqual(
+    stamps.map((e) => e.data.initial),
+    [true, false, true],
+  );
+  assert.doesNotMatch(JSON.stringify(stamps), /private/);
+  const samples = parse(
+    [sm.getHeader(), ...rows].map((x) => JSON.stringify(x)),
+    "",
+  ).samples;
+  assert.doesNotMatch(JSON.stringify(samples), /private/);
+  const replies = filter(samples, ["selected=grace/nvidia/Qwen", "context=review", "meter=false"]).filter(
+    (s) => s.counts.responses,
+  );
+  assert.deepEqual(
+    replies.map((s) => s.model),
+    ["physical/one", "physical/two", "unknown"],
+  );
+  assert.notEqual(replies[0].schema, replies[1].schema);
+  assert.equal(replies[0].level, "high");
+  assert.equal(replies[1].level, "medium");
+  assert.equal(summarize(samples).snapshots, 2);
+  assert.equal(summarize(filter(samples, ["model=two"]))["outcome:pass"], 1);
+  assert.equal(summarize(samples)["rating:partial"], 1);
+  assert.match(render(samples, "usage").join(" "), /unknown \(incomplete\)/);
+});
+
+test("resumed branches retain the right experiment, dispatch, tool owner and explicit outcome target", () => {
+  const stamp = (experiment) => ({
+    type: "custom",
+    customType: "analytics-harness",
+    data: { version: 1, experiment, task: "T1", selected: "auto/auto" },
+  });
+  const answer = (model) => ({
+    type: "message",
+    message: {
+      role: "assistant",
+      provider: "p",
+      model,
+      content: [{ type: "toolCall", id: "same", name: "read" }],
+    },
+  });
+  const rows = [
+    { type: "session", id: "s" },
+    { type: "message", message: { role: "user" } },
+    stamp("A"),
+    answer("first"),
+    { type: "custom", customType: "model-instructions", data: { profile: "guided", version: "abc" } },
+    stamp("AB"),
+    answer("second"),
+    { type: "message", parentId: "3", message: { role: "toolResult", toolName: "read", toolCallId: "same" } },
+    {
+      type: "custom",
+      parentId: "6",
+      customType: "analytics-outcome",
+      data: { targetId: "3", result: "correction" },
+    },
+  ];
+  const { samples } = parse(
+    rows.map((r, i) => JSON.stringify({ id: String(i), timestamp: new Date(i).toISOString(), ...r })),
+    "",
+  );
+  const a = filter(samples, ["experiment=A", "task=T1"]);
+  assert.equal(summarize(a).responses, 1);
+  assert.equal(summarize(a).tools, 1);
+  assert.equal(summarize(a)["outcome:correction"], 1);
+  assert.equal(filter(samples, ["profile=guided", "experiment=AB"]).length, 1);
+  assert.match(render(a, "harness").join(" "), /auto\/auto → p\/first/);
+});
+
+test("child logs and forwarded usage do not double count inherited turns or tokens", async (t) => {
+  const { dir } = harness(t);
+  const folder = join(dir, "sessions");
+  mkdirSync(join(folder, "subagents"), { recursive: true });
+  const usage = { input: 5, output: 1, totalTokens: 6 };
+  const assistant = { type: "message", message: { role: "assistant", provider: "p", model: "m", usage } };
+  for (const [id, file, last] of [
+    ["parent", "p", { type: "usage", kind: "subagent", usage }],
+    ["child", "subagents/c", { ...assistant, id: "child-reply" }],
+  ]) {
+    const rows = [{ type: "session", id }, assistant, last];
+    writeFileSync(
+      join(folder, `${file}.jsonl`),
+      rows
+        .map((r, i) => JSON.stringify({ id: String(i), timestamp: new Date(i).toISOString(), ...r }))
+        .join("\n"),
+    );
+  }
+  const { samples } = await scan(dir);
+  assert.equal(summarize(samples).input, 10);
+  assert.equal(summarize(samples).forwardedTokens, 6);
+  assert.equal(summarize(filter(samples, ["agent=child"])).responses, 1);
+  assert.equal(summarize(filter(samples, ["agent=main"])).responses, 1);
 });
 
 test("analytics separates profiles, ignores malformed lines, deduplicates forks and refreshes changed files", async (t) => {

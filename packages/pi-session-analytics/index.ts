@@ -1,12 +1,15 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createHash } from "node:crypto";
+import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
+import { getAgentDir, VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { parse, scan, type Sample } from "./history.ts";
 
 const views = [
   "overview",
   "models",
   "profiles",
+  "harness",
   "projects",
   "errors",
   "tools",
@@ -17,7 +20,26 @@ const views = [
   "behavior",
   "ratings",
 ];
-const filters = ["model", "project", "profile", "level", "agent", "mode", "since", "until"];
+const dimensions = ["selected", "harness", "context", "meter", "loadout", "schema", "experiment", "task"];
+const filters = ["model", "project", "profile", "level", "agent", "mode", "since", "until", ...dimensions];
+const price = (c: Record<string, number>) =>
+  (c.cost ? `$${c.cost.toFixed(2)}` : "unknown") + (c.unpriced || c.missingUsage ? " (incomplete)" : "");
+
+function arm(s: Sample) {
+  const route = s.selected === s.model ? s.model : `${s.selected} → ${s.model}`;
+  return [
+    s.experiment,
+    s.task,
+    s.harness,
+    s.agent,
+    route,
+    s.level,
+    s.profile,
+    s.mode,
+    `${s.loadout}@${s.schema}`,
+    `${s.context}/meter:${s.meter}`,
+  ].join(" · ");
+}
 const pct = (a = 0, b = 0) => (b ? `${((100 * a) / b).toFixed(1)}%` : "–");
 const fmt = (n = 0) => Math.round(n).toLocaleString("en-US");
 const quantile = (list: number[], p: number) =>
@@ -61,7 +83,15 @@ export function render(samples: Sample[], view: string) {
   const lines = [
     `${fmt(c.sessions)} sessions · ${fmt(c.turns)} prompts · ${fmt(c.responses)} responses · ${fmt(c.tools)} tools`,
   ];
-  if (["models", "projects", "trends", "profiles", "usage"].includes(view)) {
+  if (view === "harness") {
+    for (const [name, rows] of Map.groupBy(samples, arm)) {
+      const d = summarize(rows);
+      if (!d.responses && !d.tools && !Object.keys(d).some((k) => /^(outcome|rating):/.test(k))) continue;
+      lines.push(
+        `${name} · ${d.turns} prompts · ${fmt(d.responses)} responses · ${fmt(d.medianSeconds)}s p50 · ${fmt(d.input)} in / ${fmt(d.output)} out · verified ${fmt(d["outcome:pass"])} pass / ${fmt(d["outcome:fail"])} fail · ${fmt(d["outcome:correction"])} corrections`,
+      );
+    }
+  } else if (["models", "projects", "trends", "profiles", "usage"].includes(view)) {
     const groups = Map.groupBy(samples, (s) => {
       if (view === "projects") return s.project;
       if (view === "trends") return s.date.slice(0, 7);
@@ -74,7 +104,7 @@ export function render(samples: Sample[], view: string) {
     for (const { name, data: d } of rows) {
       if (view === "usage")
         lines.push(
-          `${name} · input ${fmt(d.input)} · cached ${fmt(d.cacheRead)} · cache writes ${fmt(d.cacheWrite)} · output ${fmt(d.output)} · $${(d.cost || 0).toFixed(2)}`,
+          `${name} · input ${fmt(d.input)} · cached ${fmt(d.cacheRead)} · cache writes ${fmt(d.cacheWrite)} · output ${fmt(d.output)} · ${price(d)}`,
         );
       else
         lines.push(
@@ -99,12 +129,14 @@ export function render(samples: Sample[], view: string) {
     );
   } else if (view === "overhead") {
     lines.push(
+      `Initial per prompt (${fmt(c.snapshots)} snapshots): ${c.snapshots ? `${fmt(c.initialPrompt / c.snapshots)} prompt chars · ${fmt(c.initialTools / c.snapshots)} tools · ${fmt(c.initialSchema / c.snapshots)} schema chars` : "unknown"}`,
       `System section updates ${fmt(c.systemChars)} chars (profile ${fmt(c.profileChars)})`,
       `${fmt(c.declaredTools)} tool declarations · ${fmt(c.toolSchemaChars)} schema chars`,
       `${fmt(c.reminders)} legacy reminders · ${fmt(c.reminderChars)} chars · ${fmt(c.meterChars)} meter chars`,
     );
   } else if (view === "behavior") {
     lines.push(
+      `Possible retry rounds ${fmt(c.retryCandidates)} · recorded corrections ${fmt(c["outcome:correction"])}`,
       `Consecutive identical calls ${fmt(c.repeated)} · failures in position 3+ ${fmt(c.failureStreak)}`,
       `Plan edit/write attempts ${fmt(c.planAttempts)} · tool output ${fmt(c.outputChars)} characters`,
       `Changed prompts ${fmt(c.changed)} · no detected check ${fmt(c.unchecked)} (heuristic)`,
@@ -116,7 +148,8 @@ export function render(samples: Sample[], view: string) {
     lines.push(
       `Tools per prompt p50/p90 ${c.median}/${c.p90} · median elapsed ${fmt(c.medianSeconds)}s`,
       `Tool errors ${pct(c.failures, c.tools)} · edit errors ${pct(c.editErrors, c.edits)} · provider errors ${fmt(c.providerErrors)}`,
-      `Input ${fmt(c.input)} · output ${fmt(c.output)} · cached ${fmt(c.cacheRead)} · reported $${(c.cost || 0).toFixed(2)}`,
+      `Input ${fmt(c.input)} · output ${fmt(c.output)} · cached ${fmt(c.cacheRead)} · reported ${price(c)}`,
+      `Child receipts (excluded from totals): ${fmt(c.forwardedTokens)} tokens`,
       `Plan edit/write attempts ${fmt(c.planAttempts)} · native context edits ${fmt(c.contextEdits)}`,
     );
   }
@@ -129,6 +162,7 @@ export function filter(samples: Sample[], args: string[]) {
     if (!filters.includes(field) || !value) throw Error(`Filters: ${filters.join(", ")} (key=value)`);
     if (field === "since") samples = samples.filter((s) => s.date >= value);
     else if (field === "until") samples = samples.filter((s) => s.date <= value);
+    else if (dimensions.includes(field)) samples = samples.filter((s) => s[field as keyof Sample] === value);
     else
       samples = samples.filter((s) =>
         String(s[field as keyof Sample])
@@ -139,11 +173,62 @@ export function filter(samples: Sample[], args: string[]) {
   return samples;
 }
 
+function recordHarness(pi: ExtensionAPI) {
+  let previous = "";
+  let lastUser: number | undefined;
+  let context = "unknown",
+    meter = "unknown";
+  const tag = (value?: string) => (value && /^[\w.-]{1,48}$/.test(value) ? value : "unknown");
+  pi.events.on("adix:context-policy", (event) => {
+    const policy = event as { mode?: string; meter?: boolean };
+    context = tag(policy?.mode);
+    meter = typeof policy?.meter === "boolean" ? String(policy.meter) : "unknown";
+  });
+  pi.on("context_with_system", ({ messages }, ctx) => {
+    // Observe Pi's replayed declarations, including deferred tools loaded between turns.
+    // Queued follow-ups can start without another before_agent_start hook.
+    const user = messages.findLast((m) => m.role === "user")?.timestamp;
+    if (user !== lastUser) previous = "";
+    lastUser = user;
+    const tools = getCurrentTools(messages);
+    const schema = JSON.stringify(tools);
+    const data = {
+      version: 1,
+      pi: VERSION,
+      selected: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown",
+      level: ctx.thinkingLevel ?? pi.getThinkingLevel(),
+      context,
+      meter,
+      schema: createHash("sha256").update(schema).digest("hex").slice(0, 12),
+      loadout: tag(process.env.PI_ANALYTICS_LOADOUT),
+      experiment: tag(process.env.PI_ANALYTICS_EXPERIMENT),
+      task: tag(process.env.PI_ANALYTICS_TASK),
+    };
+    const fingerprint = JSON.stringify(data);
+    if (previous === fingerprint) return;
+    pi.appendEntry("analytics-harness", {
+      ...data,
+      initial: !previous,
+      tools: tools.length,
+      schemaChars: schema.length,
+      promptChars: getCurrentSystemPrompt(messages).length,
+    });
+    previous = fingerprint;
+  });
+  const reset = () => {
+    previous = "";
+  };
+  pi.on("session_tree", reset);
+  return reset;
+}
+
 export default function analytics(pi: ExtensionAPI) {
+  const resetHarness = recordHarness(pi);
   pi.events.emit("powerbar:register-segment", { id: "session-analytics", label: "Run tools / failures" });
   let calls = 0,
     failures = 0;
   pi.on("before_agent_start", () => {
+    resetHarness();
     calls = failures = 0;
     pi.events.emit("powerbar:update", { id: "session-analytics", text: undefined });
   });
@@ -156,6 +241,20 @@ export default function analytics(pi: ExtensionAPI) {
       text: `${calls} tools · ${failures} errors`,
       color: failures ? "warning" : "dim",
     });
+  });
+  pi.registerCommand("outcome", {
+    description: "Record a verified pass, fail or requested correction for the last response",
+    handler: async (args, ctx) => {
+      const result = args.trim();
+      if (!ctx.isIdle() || !["pass", "fail", "correction"].includes(result))
+        return ctx.ui.notify("Use /outcome pass | fail | correction after completion", "warning");
+      const last = ctx.sessionManager
+        .getBranch()
+        .findLast((e) => e.type === "message" && e.message.role === "assistant");
+      if (!last) return ctx.ui.notify("No response to label", "warning");
+      pi.appendEntry("analytics-outcome", { result, targetId: last.id });
+      ctx.ui.notify(`Recorded ${result}`);
+    },
   });
   pi.registerCommand("rate", {
     description: "Rate the last response: good | partial | failed [reason]",
@@ -200,7 +299,10 @@ export default function analytics(pi: ExtensionAPI) {
           const models = Object.fromEntries(
             [...Map.groupBy(data, (s) => s.model)].map(([m, rows]) => [m, summarize(rows)]),
           );
-          await writeFile(file, JSON.stringify({ total: summarize(data), models }, null, 2), {
+          const harness = Object.fromEntries(
+            [...Map.groupBy(data, arm)].map(([id, rows]) => [id, summarize(rows)]),
+          );
+          await writeFile(file, JSON.stringify({ total: summarize(data), models, harness }, null, 2), {
             flag: "wx",
             mode: 0o600,
           });

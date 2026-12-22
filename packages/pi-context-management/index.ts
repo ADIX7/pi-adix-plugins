@@ -106,7 +106,9 @@ export default function contextManagement(pi: ExtensionAPI) {
   pi.on("session_tree", (_, ctx) => restore(ctx));
   pi.on("before_agent_start", (event, ctx) => {
     start = Date.now();
-    if (!policy(ctx).editable) {
+    const { mode, meter, editable } = policy(ctx);
+    pi.events.emit("adix:context-policy", { mode, meter });
+    if (!editable) {
       const tools = event.systemPromptOptions.selectedTools;
       event.systemPromptOptions.selectedTools = tools.filter((name) => name !== tool);
     }

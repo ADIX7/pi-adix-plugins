@@ -2,7 +2,28 @@ import { readdir, readFile, stat, mkdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 
-export interface Sample {
+interface Harness {
+  harness: string;
+  selected: string;
+  context: string;
+  meter: string;
+  loadout: string;
+  schema: string;
+  experiment: string;
+  task: string;
+}
+const unknown: Harness = {
+  harness: "untracked",
+  selected: "unknown",
+  context: "unknown",
+  meter: "unknown",
+  loadout: "unknown",
+  schema: "unknown",
+  experiment: "unknown",
+  task: "unknown",
+};
+
+export interface Sample extends Harness {
   key: string;
   turn: string;
   date: string;
@@ -27,6 +48,9 @@ interface State {
   level: string;
   mode: string;
   sample?: Sample;
+  settings: Harness;
+  initial?: Record<string, number>;
+  failedTool?: string;
   model: string;
   lastCall?: string;
   repeat: number;
@@ -64,8 +88,9 @@ function toolError(error: string) {
 export function parse(lines: string[], path: string): Report {
   const report: Report = { samples: [], sessions: 0, skipped: 0 };
   const states = new Map<string, State>();
-  const calls = new Map<string, Sample>();
+  const responses = new Map<string, Sample>();
   const root: State = {
+    settings: unknown,
     turn: "",
     start: 0,
     mode: "off",
@@ -105,23 +130,48 @@ export function parse(lines: string[], path: string): Report {
     const timestamp = Date.parse(e.timestamp);
     const id = `${e.id ?? `${session}:${i}`}:${e.timestamp}`;
     const msg = e.message;
-    const create = (): Sample => {
-      const sample = {
-        session,
-        project,
-        agent,
-        key: id,
-        date: e.timestamp.slice(0, 10),
-        turn: state.turn || id,
-        model: state.model,
-        profile: state.profile,
-        level: state.level,
-        mode: state.mode,
-        counts: {},
-      };
+    const create = (owner?: Sample): Sample => {
+      const sample: Sample = owner
+        ? { ...owner, key: id, date: e.timestamp.slice(0, 10), counts: {} }
+        : {
+            ...state.settings,
+            session,
+            project,
+            agent,
+            key: id,
+            date: e.timestamp.slice(0, 10),
+            turn: state.turn || id,
+            model: state.model,
+            profile: state.profile,
+            level: state.level,
+            mode: state.mode,
+            counts: {},
+          };
       report.samples.push(sample);
       return sample;
     };
+    if (e.type === "custom" && e.customType === "analytics-harness" && e.data?.version === 1) {
+      const d = e.data;
+      state.settings = {
+        harness: `v1/pi-${clean(d.pi)}`,
+        selected: clean(d.selected),
+        context: clean(d.context),
+        meter: clean(d.meter),
+        loadout: clean(d.loadout),
+        schema: clean(d.schema),
+        experiment: clean(d.experiment),
+        task: clean(d.task),
+      };
+      state.level = clean(d.level);
+      if (d.initial)
+        state.initial = {
+          snapshots: 1,
+          initialPrompt: Number(d.promptChars) || 0,
+          initialSchema: Number(d.schemaChars) || 0,
+          initialTools: Number(d.tools) || 0,
+        };
+      continue;
+    }
     if (e.type === "model_change") state.model = clean(`${e.provider}/${e.modelId}`);
     if (e.type === "thinking_level_change") state.level = clean(e.thinkingLevel);
     if (e.customType === "model-instructions") state.profile = clean(`${e.data?.profile}@${e.data?.version}`);
@@ -130,19 +180,25 @@ export function parse(lines: string[], path: string): Report {
     if (e.customType === "plan-strict-mode-enter") state.mode = "plan-strict";
     if (e.customType === "plan-mode-exit") state.mode = "off";
     if (msg?.role === "user") {
+      if (!state.initial) state.settings = unknown;
       state.turn = id;
       state.start = timestamp;
       state.sample = undefined;
       state.lastCall = undefined;
+      state.failedTool = undefined;
       state.repeat = 0;
       continue;
     }
     if (msg?.role === "assistant") {
-      state.model = clean(`${msg.provider}/${msg.model}`);
-      state.level = clean(msg.thinkingLevel ?? state.level);
+      state.model = msg.provider && msg.model ? clean(`${msg.provider}/${msg.model}`) : "unknown";
       state.sample = create();
+      state.sample.level = clean(msg.thinkingLevel ?? state.level);
+      responses.set(e.id, state.sample);
       const c = state.sample.counts;
       c.responses = 1;
+      Object.assign(c, state.initial);
+      state.initial = undefined;
+      if (!msg.usage) c.missingUsage = 1;
       if (state.start && timestamp >= state.start) c.elapsedMs = timestamp - state.start;
       if (msg.stopReason === "error") {
         c.providerErrors = 1;
@@ -150,7 +206,7 @@ export function parse(lines: string[], path: string): Report {
       } else if (msg.stopReason === "aborted" || msg.stopReason === "length") c[msg.stopReason] = 1;
       for (const block of Array.isArray(msg.content) ? msg.content : []) {
         if (block?.type !== "toolCall") continue;
-        calls.set(block.id, state.sample);
+        if (state.failedTool === block.name) c.retryCandidates = 1;
         const command = String(block.arguments?.command ?? "");
         if (
           block.name === "bash" &&
@@ -164,17 +220,11 @@ export function parse(lines: string[], path: string): Report {
       }
     }
     if (msg?.role === "toolResult") {
-      const owner = calls.get(msg.toolCallId) ?? state.sample;
-      if (owner) state.model = owner.model;
-      // Separate keys let a fork share a call while contributing a new result.
-      const result = create();
-      if (owner) {
-        result.turn = owner.turn;
-        result.profile = owner.profile;
-        result.mode = owner.mode;
-      }
+      // Pi persists each batch after its assistant. Call IDs can repeat on sibling branches.
+      const result = create(state.sample);
       const c = result.counts;
       const name = clean(msg.toolName);
+      state.failedTool = msg.isError ? name : undefined;
       c.tools = 1;
       c[`tool:${name}`] = 1;
       c.outputChars = length(msg.content);
@@ -191,7 +241,7 @@ export function parse(lines: string[], path: string): Report {
         c[`reason:${toolError(error)}`] = 1;
         if (++state.repeat >= 3) c.failureStreak = 1;
       } else state.repeat = 0;
-      if (msg.usage) addUsage(c, msg.usage);
+      if (msg.usage) addUsage(c, msg.usage, name === "subagent");
       continue;
     }
     if (msg?.role === "system") {
@@ -207,10 +257,10 @@ export function parse(lines: string[], path: string): Report {
       c.reminderChars = length(e.content);
     }
     if (e.type === "compaction") create().counts.compactions = 1;
-    if (e.type === "context_edit") create().counts.contextEdits = 1;
-    if (e.customType === "context-meter") create().counts.meterChars = length(e.data?.text);
+    if (e.type === "context_edit") create(state.sample).counts.contextEdits = 1;
+    if (e.customType === "context-meter") create(state.sample).counts.meterChars = length(e.data?.text);
     if (e.customType === "context-management") {
-      const c = create().counts;
+      const c = create(state.sample).counts;
       if (!state.afterEdit && state.sample) {
         const before = state.sample.counts;
         c.beforeTokens = (before.input || 0) + (before.cacheRead || 0) + (before.cacheWrite || 0);
@@ -220,16 +270,13 @@ export function parse(lines: string[], path: string): Report {
       c[`context:${clean(e.data?.action)}`] = 1;
       c.charsSaved = Number(e.data?.charsSaved) || 0;
     }
-    if (
-      e.customType === "analytics-rating" &&
-      state.sample &&
-      ["good", "partial", "failed"].includes(e.data?.rating)
-    ) {
-      const rating = create();
-      rating.turn = state.sample.turn;
-      rating.model = state.sample.model;
-      rating.profile = state.sample.profile;
-      rating.counts[`rating:${e.data.rating}`] = 1;
+    if (e.type === "custom" && ["analytics-rating", "analytics-outcome"].includes(e.customType)) {
+      const owner = e.data?.targetId ? responses.get(e.data.targetId) : state.sample;
+      if (!owner) continue;
+      if (e.customType === "analytics-rating" && ["good", "partial", "failed"].includes(e.data?.rating))
+        create(owner).counts[`rating:${e.data.rating}`] = 1;
+      if (e.customType === "analytics-outcome" && ["pass", "fail", "correction"].includes(e.data?.result))
+        create(owner).counts[`outcome:${e.data.result}`] = 1;
     }
     if (msg?.role === "assistant" && msg.usage) {
       const c = state.sample!.counts;
@@ -243,15 +290,21 @@ export function parse(lines: string[], path: string): Report {
     if (e.usage) {
       const row = create();
       if (e.type === "usage") row.model = clean(`${e.provider}/${e.model}`);
-      addUsage(row.counts, e.usage);
+      addUsage(row.counts, e.usage, e.kind === "subagent");
     }
   }
   return report;
 }
 
-function addUsage(c: Record<string, number>, usage: any) {
+function addUsage(c: Record<string, number>, usage: any, forwarded = false) {
+  // Parent-side child receipts overlap child logs; report separately, never add twice.
+  if (forwarded) {
+    c.forwardedTokens = Number(usage.totalTokens) || 0;
+    return;
+  }
   for (const k of ["input", "output", "cacheRead", "cacheWrite"]) c[k] = Number(usage[k]) || 0;
-  c.cost = Number(usage.cost?.total) || 0;
+  if (Number.isFinite(usage.cost?.total) && usage.cost.total > 0) c.cost = usage.cost.total;
+  else c.unpriced = 1;
   if (c.responses) c.peak = c.input + c.cacheRead + c.cacheWrite + c.output;
 }
 
@@ -290,7 +343,7 @@ export async function scan(dir: string, rebuild = false, extra?: string): Promis
         out.skipped++;
         continue;
       }
-      const stamp = `${info.size}:${info.mtimeMs}`;
+      const stamp = `harness-v1:${info.size}:${info.mtimeMs}`;
       const cached = get.get(path, stamp);
       let report: Report;
       if (cached) report = JSON.parse(String(cached.data));

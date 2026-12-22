@@ -1,10 +1,11 @@
 // Manual offline integration test: use installed Pi against a loopback-only fake provider.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { parse } from "../packages/pi-session-analytics/history.ts";
 import { promisify } from "node:util";
 
 const dir = await mkdtemp(join(tmpdir(), "adix-smoke-"));
@@ -66,7 +67,8 @@ try {
       "pi",
       [
         "--offline",
-        "--no-session",
+        "--session",
+        join(dir, `${flags.length}.jsonl`),
         "-ne",
         "-nc",
         ...extensions,
@@ -82,6 +84,18 @@ try {
     const { stdout, stderr } = await execution;
     assert.match(stdout, /done/);
     assert.doesNotMatch(stderr, /error/i);
+    const path = join(dir, `${flags.length}.jsonl`);
+    const lines = (await readFile(path, "utf8")).split("\n");
+    const responses = parse(lines, path).samples.filter((s) => s.counts.responses);
+    assert.equal(responses.length, requests.length);
+    assert.equal(responses.filter((s) => s.counts.snapshots).length, 1);
+    for (const s of responses) {
+      assert.equal(s.selected, "mock/test");
+      assert.equal(s.context, "autonomous");
+      assert.equal(s.meter, "true");
+      assert.match(s.profile, /^test@/);
+    }
+    assert.doesNotMatch(JSON.stringify(requests), /analytics-harness|analytics-outcome/);
   }
   calls = [() => ["edit", {}]];
   await run("--plan");
@@ -99,7 +113,7 @@ try {
     () => ["read", { path: "test.txt" }],
     () => ["context_manage", { action: "inspect" }],
     (r) => {
-      id = JSON.stringify(r.messages.at(-1)).match(/([a-f0-9]{8}) read /)?.[1];
+      id = JSON.stringify(r.messages.at(-1)).match(/([a-f0-9]{8}) \| read \|/)?.[1];
       return ["context_manage", { action: "archive", ids: [id ?? "missing"] }];
     },
     () => ["context_manage", { action: "restore", ids: [id ?? "missing"] }],
