@@ -126,6 +126,9 @@ export function render(samples: Sample[], view: string) {
       `${fmt(c["context:shorten"])} shortened · ${fmt(c["context:archive"])} archived · ${fmt(c["context:restore"])} restored · ${fmt(c.recalls)} recall rounds`,
       `~${fmt(c.charsSaved / 4 || 0)} net tokens removed (not billing savings)`,
       `Cache read share before/after management batches: ${pct(c.beforeCached, c.beforeTokens)} / ${pct(c.afterCached, c.afterTokens)}`,
+      c.cachePairs
+        ? `${fmt(c.cachePairs)} matched next responses: ~${fmt(c.cacheAtRisk)} prior cached tokens at risk · observed cache-read change ${fmt(c.cacheReadDelta)} tokens (not causal)`
+        : "No matched cache estimates yet",
     );
   } else if (view === "overhead") {
     lines.push(

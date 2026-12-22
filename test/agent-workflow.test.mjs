@@ -257,6 +257,98 @@ test("native context projection shortens, recalls, restores, protects users and 
   assert.match(run("context_with_system", { messages }).messages[0].content.at(-1).text, /ctx ~2500/);
 });
 
+test("cache previews charge the earliest changed suffix once and leave review and history untouched", async (t) => {
+  const { ctx, commands, call, id, sm, finish, read } = contextHarness(t);
+  await commands["context-management"]("review");
+  ctx.ui.confirm = async () => assert.fail("Inspection must not request a mutation");
+  const preview = async (...ids) =>
+    (await call({ action: "inspect", preview: "archive", ids })).content[0].text;
+  assert.match(await preview(id), /risk unknown/);
+  const recent = sm.appendMessage({ ...sm.getEntry(id).message, toolCallId: "recent" });
+  sm.appendMessage({
+    role: "assistant",
+    content: text("done"),
+    provider: "p",
+    model: "m",
+    usage: { input: 3, cacheRead: 750, cacheWrite: 0 },
+  });
+  const before = sm.getBranch().length;
+  const listing = (await call({ action: "inspect" })).content[0].text;
+  assert.match(listing, /cache read share 100%/);
+  assert.match(listing, /1500\/1500 \| 375 \| 50%/);
+  assert.match(await preview(id), /prefix ~3, affected suffix ~751 .*risk ~747/);
+  assert.match(await preview(recent), /prefix ~378, affected suffix ~376 .*risk ~372/);
+  assert.match(await preview(recent, id), /2 changes: .*prefix ~3, affected suffix ~751 .*risk ~747/);
+  await assert.rejects(preview(id, id), /Duplicate/);
+  await assert.rejects(call({ action: "archive", preview: "restore", ids: [id] }), /only with inspect/);
+  const entries = [{ id, summary: "summary" }];
+  assert.match(
+    (await call({ action: "inspect", preview: "shorten", entries })).content[0].text,
+    /tokens saved/,
+  );
+  assert.equal(sm.getBranch().length, before);
+  assert(!finish().some((e) => e.type === "context_edit"));
+  ctx.ui.confirm = async (_, message) => message.includes("risk ~747");
+  await call({ action: "shorten", entries });
+  const edits = finish();
+  const receipt = edits.find((e) => e.customType === "context-cache-estimate");
+  assert.deepEqual(receipt.data, { overlap: 747 });
+  assert.match(read(), /summary/);
+  assert.match(
+    (await call({ action: "inspect", preview: "restore", ids: [id] })).content[0].text,
+    /tokens added/,
+  );
+  assert.match(read(), /summary/);
+});
+
+test("inspect follows the retained branch and excludes compacted evidence", async (t) => {
+  const { commands, call, id, sm, run, user } = contextHarness(t);
+  await commands["context-management"]("autonomous");
+  const preview = () => call({ action: "inspect", preview: "archive", ids: [id] });
+  const original = sm.getEntry(id).message;
+  sm.branch(user);
+  run("session_tree");
+  await assert.rejects(preview(), /ineligible/);
+  sm.branch(id);
+  run("session_tree");
+  await preview();
+  const keep = sm.appendMessage({ role: "user", content: text("new prompt"), timestamp: 2 });
+  sm.appendCompaction("summary", keep, 400);
+  await assert.rejects(preview(), /ineligible/);
+  await assert.rejects(call({ action: "recall", id }), /ineligible/);
+  const latest = sm.appendMessage({ ...original, toolCallId: "latest" });
+  const listing = (await call({ action: "inspect" })).content[0].text;
+  assert(listing.includes(latest) && !listing.includes(id));
+  assert.match(listing, /cache read share unknown/);
+});
+
+test("analytics pairs estimates with only the next comparable response", () => {
+  const response = (cacheRead, model = "m") => ({
+    type: "message",
+    message: {
+      role: "assistant",
+      provider: "p",
+      model,
+      content: [],
+      usage: { input: 10, cacheRead, cacheWrite: 0 },
+    },
+  });
+  const receipt = { type: "custom", customType: "context-cache-estimate", data: { overlap: 60 } };
+  function sample(...next) {
+    const rows = [{ type: "session", id: "session" }, response(90), receipt, ...next];
+    return parse(
+      rows.map((r, i) => JSON.stringify({ id: String(i), timestamp: new Date(i).toISOString(), ...r })),
+      "",
+    ).samples;
+  }
+  const paired = sample(response(40), response(110));
+  assert.equal(summarize(paired).cachePairs, 1);
+  assert.match(render(paired, "context").join(" "), /~60 prior cached tokens at risk .*change -50 tokens/);
+  for (const gap of [response(undefined), response(50, "other"), { type: "compaction" }]) {
+    assert.equal(summarize(sample(gap, response(10))).cachePairs, undefined);
+  }
+});
+
 test("review denial and headless mode leave history unchanged", async (t) => {
   const { ctx, commands, id, call, read, finish } = contextHarness(t);
   await commands["context-management"]("review");

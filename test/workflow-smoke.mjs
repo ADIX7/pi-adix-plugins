@@ -38,6 +38,13 @@ const server = createServer(async (req, res) => {
       `data: ${JSON.stringify({ id: "chatcmpl-test", object: "chat.completion.chunk", model: "test", created: 1, choices: [{ index: 0, delta: content, finish_reason }] })}\n\n`,
     );
   }
+  const usage = {
+    prompt_tokens: 2000,
+    completion_tokens: 10,
+    total_tokens: 2010,
+    prompt_tokens_details: { cached_tokens: requests.length === 5 ? 800 : 1900 },
+  };
+  res.write(`data: ${JSON.stringify({ id: "chatcmpl-test", model: "test", choices: [], usage })}\n\n`);
   res.end("data: [DONE]\n\n");
 });
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
@@ -137,16 +144,23 @@ try {
     () => ["context_manage", { action: "inspect" }],
     (r) => {
       id = JSON.stringify(r.messages.at(-1)).match(/([a-f0-9]{8}) \| read \|/)?.[1];
-      return ["context_manage", { action: "archive", ids: [id ?? "missing"] }];
+      return ["context_manage", { action: "inspect", preview: "archive", ids: [id ?? "missing"] }];
     },
+    () => ["context_manage", { action: "archive", ids: [id ?? "missing"] }],
     () => ["context_manage", { action: "restore", ids: [id ?? "missing"] }],
   ];
-  await run();
-  assert.equal(requests.length, 5);
+  const memory = await run();
+  assert.equal(requests.length, 6);
   assert(id, JSON.stringify(requests[2].messages.at(-1)));
   assert.match(JSON.stringify(requests[1].messages.at(-1)), /ctx ~/);
-  assert(!JSON.stringify(requests[3].messages).includes(marker));
-  assert(JSON.stringify(requests[4].messages).includes(marker));
+  assert.match(JSON.stringify(requests[3].messages.at(-1)), /Preview only.*affected suffix/);
+  assert(JSON.stringify(requests[3].messages).includes(marker));
+  assert(!JSON.stringify(requests[4].messages).includes(marker));
+  assert(JSON.stringify(requests[5].messages).includes(marker));
+  assert.equal(memory[4].counts.cachePairs, 1);
+  assert.equal(memory[4].counts.cacheReadDelta, -1100);
+  assert.equal(memory[5].counts.cacheReadDelta, 1100);
+  assert.doesNotMatch(JSON.stringify(requests), /context-cache-estimate/);
   const names = (i) => requests[i].tools.map((t) => t.function.name);
   const size = () => JSON.stringify(requests[0].tools).length;
   const standard = size();

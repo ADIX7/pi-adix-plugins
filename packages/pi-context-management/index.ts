@@ -3,6 +3,7 @@ import { join, matchesGlob } from "node:path";
 import { Type } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
+  estimateTokens,
   getAgentDir,
   type ExtensionAPI,
   type ExtensionContext,
@@ -18,6 +19,7 @@ interface Config {
 }
 const parameters = Type.Object({
   action: StringEnum(["inspect", "recall", "archive", "shorten", "restore"] as const),
+  preview: Type.Optional(StringEnum(["archive", "shorten", "restore"] as const)),
   ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 20 })),
   entries: Type.Optional(
     Type.Array(Type.Object({ id: Type.String(), summary: Type.String({ maxLength: 4000 }) }), {
@@ -52,6 +54,53 @@ export function eligible(entries: ProjectedSessionEntry[]) {
 
 type Change = { id: string; before: string; after: string; action: string };
 const response = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
+
+function cacheUsage(usage?: { input: number; cacheRead: number; cacheWrite: number }) {
+  if (!usage) return;
+  const { input, cacheRead, cacheWrite } = usage;
+  const total = input + cacheRead + cacheWrite;
+  if (!Number.isFinite(total) || total <= 0 || Math.min(input, cacheRead, cacheWrite) < 0) return;
+  return { input: total, read: cacheRead, share: `${Math.round((100 * cacheRead) / total)}%` };
+}
+
+// Estimate against the retained projection, including non-editable messages between targets.
+// The latest assistant's usage covers its input, not that assistant or subsequent tool results.
+function measure(entries: ProjectedSessionEntry[]) {
+  let total = 0;
+  const positions = new Map<string, number>();
+  let cache: ReturnType<typeof cacheUsage>;
+  let boundary = 0;
+  for (const { sourceEntry, messages } of entries) {
+    for (const message of messages) {
+      if (message.role === "toolResult") positions.set(sourceEntry.id, total);
+      if (message.role === "assistant") {
+        boundary = total;
+        cache = cacheUsage(message.usage);
+      }
+      total += estimateTokens(message);
+    }
+  }
+  function impact(ids: string[]) {
+    const prefix = Math.min(...ids.map((id) => positions.get(id)!));
+    // Approximate where the first edit falls in the last reported input token range.
+    const overlap =
+      cache && boundary > 0
+        ? Math.max(0, cache.read - Math.round((cache.input * prefix) / boundary))
+        : undefined;
+    return { prefix, suffix: total - prefix, overlap };
+  }
+  return { total, cache, impact };
+}
+
+function batchEstimate(measurement: ReturnType<typeof measure>, changes: Change[]) {
+  const impact = measurement.impact(changes.map((c) => c.id));
+  const saved = Math.round(changes.reduce((sum, c) => sum + c.before.length - c.after.length, 0) / 4);
+  return (
+    `${changes.length} ${changes.length === 1 ? "change" : "changes"}: ~${Math.abs(saved)} active tokens ${saved < 0 ? "added" : "saved"}; ` +
+    `unchanged prefix ~${impact.prefix}, affected suffix ~${impact.suffix} before edits; ` +
+    `prior cache reads at risk ${impact.overlap == null ? "unknown" : `~${impact.overlap}`} (provider-dependent).`
+  );
+}
 
 export default function contextManagement(pi: ExtensionAPI) {
   let config: Config = {};
@@ -134,30 +183,38 @@ export default function contextManagement(pi: ExtensionAPI) {
     executionMode: "sequential",
     parameters,
     description:
-      "Manage completed text tool results. Call inspect first (largest results first). Copy result IDs from its first column; never invent IDs or use tool call IDs. Actions: recall id (offset/limit in characters); archive ids; shorten entries [{id,summary}]; restore ids. Batch large savings: editing old results invalidates cached prefixes. Changes apply after the tool round.",
+      "Manage completed text tool results. Inspect first; copy result IDs from column one, not tool call IDs. Actions: recall id (offset/limit in characters); archive ids; shorten entries [{id,summary}]; restore ids. For a dry run use inspect with preview set to the action and its arguments. Early changes can lose cache hits. Edits apply after the tool round.",
     async execute(call, args, signal, _, ctx) {
       const { mode, editable } = policy(ctx);
       if (!editable) throw Error("Context management inactive");
-      const rows = eligible(ctx.sessionManager.buildSessionProjection().entries);
+      const projection = ctx.sessionManager.buildSessionProjection().entries;
+      const rows = eligible(projection);
       const offset = args.offset ?? 0;
-      if (args.action === "inspect") {
+      if (args.preview && args.action !== "inspect") throw Error("Use preview only with inspect");
+      if (args.action === "inspect" && !args.preview) {
+        const { total, cache, impact } = measure(projection);
+        const share = cache?.share ?? "unknown";
+        const saved = [...rows.values()].reduce((n, r) => n + r.original.length - r.text.length, 0);
         const page = [...rows]
           .sort((a, b) => b[1].text.length - a[1].text.length)
           .slice(offset, offset + Math.min(args.limit ?? 15, 40));
         return response(
-          `${rows.size} results\nResult ID | Tool | Current/original characters | Preview\n` +
+          `${rows.size} results; ~${Math.round(saved / 4)} active tokens saved; last cache read share ${share}. Estimates only; cache reuse depends on provider.\n` +
+            `Result ID | Tool | Current/original chars | ~tokens | position from start | ~suffix tokens | Preview\n` +
             page
-              .map(
-                ([id, r]) =>
-                  `${id} | ${r.name} | ${r.text.length}/${r.original.length} | ${r.text.slice(0, 60).replace(/\s+/g, " ")}`,
-              )
+              .map(([id, r]) => {
+                const { prefix, suffix } = impact([id]);
+                return `${id} | ${r.name} | ${r.text.length}/${r.original.length} | ${Math.ceil(r.text.length / 4)} | ${Math.round((100 * prefix) / Math.max(1, total))}% | ${suffix} | ${r.text.slice(0, 60).replace(/\s+/g, " ")}`;
+              })
               .join("\n"),
         );
       }
       function getResult(id: string) {
         const row = rows.get(id);
         if (!row)
-          throw Error(`Unknown or ineligible result ID: ${id}. Call context_manage with action "inspect" and copy a result ID from the first column.`);
+          throw Error(
+            `Unknown or ineligible result ID: ${id}. Call context_manage with action "inspect" and copy a result ID from the first column.`,
+          );
         return row;
       }
       if (args.action === "recall") {
@@ -166,14 +223,15 @@ export default function contextManagement(pi: ExtensionAPI) {
           `${row.original.length} characters, offset ${offset}\n${row.original.slice(offset, offset + Math.min(args.limit ?? 4000, 10000))}`,
         );
       }
-      const action = args.action;
+      const action = args.preview ?? args.action;
       if (action !== "shorten" && action !== "archive" && action !== "restore") throw Error("Unknown action");
       const targets = action === "shorten" ? args.entries : args.ids?.map((id) => ({ id, summary: "" }));
       if (!targets?.length) throw Error(action === "shorten" ? "Provide entries" : "Provide ids");
       const used = new Set([...pending.values()].flat().map((c) => c.id));
       const changes = targets.map(({ id, summary }) => {
         const row = getResult(id);
-        if (used.has(id)) throw Error(`Duplicate result ID: ${id}. Target each result only once per tool round.`);
+        if (used.has(id))
+          throw Error(`Duplicate result ID: ${id}. Target each result only once per tool round.`);
         used.add(id);
         if (action === "restore" && !row.archived) throw Error("Already original");
         if (action === "shorten" && !summary.trim()) throw Error("Missing summary");
@@ -185,11 +243,20 @@ export default function contextManagement(pi: ExtensionAPI) {
           throw Error("Replacement would not save space");
         return { id, before: row.text, after, action };
       });
+      if (args.action === "inspect")
+        return response(`Preview only. ${batchEstimate(measure(projection), changes)}`);
       if (mode === "review") {
         const preview = changes
           .map((c) => `${c.id}: ${c.before.length} → ${c.after.length} chars\n${c.after.slice(0, 250)}`)
           .join("\n");
-        if (!ctx.hasUI || !(await ctx.ui.confirm(`Context: ${action}?`, preview, { signal })))
+        if (
+          !ctx.hasUI ||
+          !(await ctx.ui.confirm(
+            `Context: ${action}?`,
+            `${batchEstimate(measure(projection), changes)}\n${preview}`,
+            { signal },
+          ))
+        )
           return response("Not approved. Context unchanged.");
       }
       if (signal?.aborted) throw Error("Cancelled");
@@ -204,9 +271,11 @@ export default function contextManagement(pi: ExtensionAPI) {
     const policyNow = policy(ctx);
     if (pending.size && policyNow.editable && !ctx.signal?.aborted) {
       const rows = eligible(event.context.contextEntries);
+      const applied: Change[] = [];
       for (const result of event.toolResults) {
         const batch = pending.get(result.toolCallId);
         if (!batch || result.isError || batch.some((c) => rows.get(c.id)?.text !== c.before)) continue;
+        applied.push(...batch);
         for (const c of batch) {
           entries.push({ type: "context_edit", targetId: c.id, replacement: { content: c.after } });
           entries.push({
@@ -216,14 +285,18 @@ export default function contextManagement(pi: ExtensionAPI) {
           });
         }
       }
+      if (applied.length) {
+        const { overlap } = measure(event.context.contextEntries).impact(applied.map((c) => c.id));
+        if (overlap != null)
+          entries.push({ type: "custom", customType: "context-cache-estimate", data: { overlap } });
+      }
     }
     pending.clear();
     const usage = ctx.getContextUsage();
     if (policyNow.meter && usage?.tokens != null && event.message.role === "assistant") {
       const call = event.toolResults.at(-1)!.toolCallId;
-      const u = event.message.usage;
-      const cache = Math.round((100 * u.cacheRead) / Math.max(1, u.input + u.cacheRead + u.cacheWrite));
-      const text = `[ctx ~${usage.tokens}/${usage.contextWindow} | cache ${cache}% | ${Math.round((Date.now() - start) / 1000)}s]`;
+      const share = cacheUsage(event.message.usage)?.share ?? "unknown";
+      const text = `[ctx ~${usage.tokens}/${usage.contextWindow} | cache ${share} | ${Math.round((Date.now() - start) / 1000)}s]`;
       meters.set(call, text);
       entries.push({ type: "custom", customType: "context-meter", data: { call, text } });
     }

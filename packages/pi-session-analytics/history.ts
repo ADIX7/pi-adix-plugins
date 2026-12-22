@@ -70,6 +70,7 @@ interface State {
   lastCall?: string;
   repeat: number;
   afterEdit?: boolean;
+  cacheEstimate?: { model: string; before: number; overlap: number };
 }
 const key = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 24);
 const length = (content: any) =>
@@ -284,7 +285,17 @@ export function parse(lines: string[], path: string): Report {
       c.reminders = 1;
       c.reminderChars = length(e.content);
     }
-    if (e.type === "compaction") create().counts.compactions = 1;
+    if (e.type === "compaction") {
+      create().counts.compactions = 1;
+      state.cacheEstimate = undefined;
+      state.afterEdit = false;
+    }
+    if (e.type === "custom" && e.customType === "context-cache-estimate" && state.sample) {
+      const { model, counts } = state.sample;
+      const overlap = e.data?.overlap;
+      if (Number.isSafeInteger(overlap) && overlap >= 0 && overlap <= counts.cacheRead)
+        state.cacheEstimate = { model, before: counts.cacheRead, overlap };
+    }
     if (e.type === "context_edit") create(state.sample).counts.contextEdits = 1;
     if (e.customType === "context-meter") create(state.sample).counts.meterChars = length(e.data?.text);
     if (e.customType === "context-management") {
@@ -306,13 +317,30 @@ export function parse(lines: string[], path: string): Report {
       if (e.customType === "analytics-outcome" && ["pass", "fail", "correction"].includes(e.data?.result))
         create(owner).counts[`outcome:${e.data.result}`] = 1;
     }
-    if (msg?.role === "assistant" && msg.usage) {
+    if (msg?.role === "assistant") {
+      const estimate = state.cacheEstimate;
+      state.cacheEstimate = undefined;
+      const afterEdit = state.afterEdit;
+      state.afterEdit = false;
+      if (!msg.usage) continue;
       const c = state.sample!.counts;
       addUsage(c, msg.usage);
-      if (state.afterEdit && c.peak) {
+      if (
+        estimate &&
+        estimate.model === state.model &&
+        state.model !== "unknown" &&
+        Number.isFinite(msg.usage.cacheRead) &&
+        c.input + c.cacheRead + c.cacheWrite > 0 &&
+        !c.providerErrors &&
+        !c.aborted
+      ) {
+        c.cachePairs = 1;
+        c.cacheAtRisk = estimate.overlap;
+        c.cacheReadDelta = c.cacheRead - estimate.before;
+      }
+      if (afterEdit && c.peak) {
         c.afterTokens = c.input + c.cacheRead + c.cacheWrite;
         c.afterCached = c.cacheRead;
-        state.afterEdit = false;
       }
     }
     if (e.usage) {
@@ -371,7 +399,7 @@ export async function scan(dir: string, rebuild = false, extra?: string): Promis
         out.skipped++;
         continue;
       }
-      const stamp = `harness-v1:${info.size}:${info.mtimeMs}`;
+      const stamp = `harness-v1-cache-pairs:${info.size}:${info.mtimeMs}`;
       const cached = get.get(path, stamp);
       let report: Report;
       if (cached) report = JSON.parse(String(cached.data));
