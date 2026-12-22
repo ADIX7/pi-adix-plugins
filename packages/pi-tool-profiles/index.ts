@@ -28,7 +28,10 @@ interface Config {
   delegation?: {
     visibility?: "standard" | "progressive";
     guidance?: "original" | "aware";
-    policy?: { sameProvider?: boolean };
+    policy?: {
+      sameProvider?: boolean;
+      providers?: Record<string, { allowAllModels?: boolean; tiers?: unknown[] }>;
+    };
   };
 }
 function readConfig(): Config {
@@ -129,6 +132,13 @@ export default function toolProfiles(pi: ExtensionAPI) {
       const perModel = settings.modelThinkingLevels?.[model];
       const configured = perModel ?? settings.defaultThinkingLevel ?? "medium";
       const origin = perModel ? "model default" : "global default";
+      const providerPolicy = config.delegation?.policy?.providers?.[ctx.model?.provider ?? ""];
+      const ceiling =
+        providerPolicy?.allowAllModels === true
+          ? "all physical models"
+          : providerPolicy?.tiers?.length
+            ? "tier ceiling"
+            : "parent model only";
       const status = { model, instructions: "unknown", context: "unknown", meter: "unknown" };
       pi.events.emit("adix:query-harness", status);
       ctx.ui.notify(
@@ -139,7 +149,7 @@ export default function toolProfiles(pi: ExtensionAPI) {
           `Tools          ${toolStatus()}`,
           `Delegation     ${managing && active() ? (delegated ? "controls revealed" : "progressive") : "normal visibility policy"} · ${aware && active() ? "aware" : "original"}`,
           ...(config.delegation?.policy?.sameProvider
-            ? ["Child policy   same provider · tier ceiling · inherit on violation (configured)"]
+            ? [`Child policy   same provider · ${ceiling} · inherit on violation (configured)`]
             : []),
           `Context        ${status.context}`,
           `Meter          ${status.meter}`,

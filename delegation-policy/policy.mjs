@@ -27,6 +27,7 @@ export function decide(parent, candidate, providers) {
   if (candidate.id === parent.id) return;
   const rule = Object.hasOwn(providers, parent.provider) && providers[parent.provider];
   if (!rule) return 'inherit only';
+  if (rule.allowAllModels === true) return;
   const { tiers, fallbackTier } = rule;
   const ceiling = rank(tiers, parent.id) ?? tiers.findIndex(t => t.name === fallbackTier);
   const target = rank(tiers, candidate.id);

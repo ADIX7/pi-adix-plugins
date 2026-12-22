@@ -8,6 +8,7 @@ import { decide } from "../delegation-policy/policy.mjs";
 
 const groups = [["luna", "haiku"], ["terra"], ["sol", "sonnet"], ["opus"], ["astra", "fable"]];
 const providers = {
+  grace: { allowAllModels: true },
   host: {
     fallbackTier: "sol",
     tiers: groups.map((names) => ({ name: names[0], models: names.map((name) => `${name}-*`) })),
@@ -42,9 +43,22 @@ test("ranked parents may delegate within and below their tier; fallback applies 
   assert.equal(decide(get("new"), get("new"), providers), undefined);
   assert.equal(decide(get("new"), get("other"), providers), "unranked target");
   assert.equal(decide(get("astra"), get("new"), providers), "unranked target");
-  assert.equal(decide(get("vendor/qwen"), get("vendor/other"), providers), "inherit only");
+  assert.equal(decide(get("vendor/qwen"), get("vendor/other"), providers), undefined);
   assert.equal(decide(get("astra"), get("vendor/qwen"), providers), "provider isolation");
   assert.equal(decide(get("astra"), get("sol-virtual"), providers), "virtual target");
+});
+
+test("Grace exemption is exact, physical-only and never crosses providers", () => {
+  const parent = get("vendor/qwen");
+  assert.equal(decide(parent, model("new/model", "grace"), providers), undefined);
+  assert.equal(decide(parent, model("router", "grace", "pi-virtual"), providers), "virtual target");
+  assert.equal(decide(parent, undefined, providers), "unknown model");
+  for (const provider of ["grace_direct", "grace_direct_small", "unconfigured"]) {
+    const other = model("vendor/qwen", provider);
+    assert.equal(decide(parent, other, providers), "provider isolation");
+    assert.equal(decide(other, parent, providers), "provider isolation");
+    assert.equal(decide(other, model("new/model", provider), providers), "inherit only");
+  }
 });
 
 const npm = join(homedir(), ".pi/agent/npm");
@@ -84,7 +98,9 @@ test(
       assert.equal(launch("new", "host/opus-1"), "host/new");
       assert.equal(launch("new", "sonnet-1"), "host/sonnet-1");
       assert.equal(launch("vendor/qwen", "host/luna-1"), "grace/vendor/qwen");
-      assert.equal(launch("vendor/qwen", "grace/vendor/other"), "grace/vendor/qwen");
+      assert.equal(launch("vendor/qwen", "grace/vendor/other"), "grace/vendor/other");
+      assert.equal(launch("vendor/other", "grace/vendor/qwen:high"), "grace/vendor/qwen:high");
+      assert.equal(launch("vendor/qwen", "grace/unknown"), "grace/vendor/qwen");
       const child = launch("astra", "terra-1").split("/")[1];
       assert.equal(launch(child, "host/sol-1"), "host/terra-1");
       assert.throws(() => launch("sol-virtual", "sol-1"), /physical parent/);
