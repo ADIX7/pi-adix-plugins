@@ -136,6 +136,46 @@ test("profiles match nested models, ignore untrusted project, respond to overrid
   assert.equal(apply(), undefined);
 });
 
+test("profile list describes every profile without changing prompt text or selection", async (t) => {
+  const { dir, pi, run, commands, notices, sm } = harness(t);
+  writeFileSync(
+    join(dir, "model-instructions.json"),
+    JSON.stringify({
+      defaultProfile: "outcome",
+      profiles: {
+        outcome: {
+          description: "Verify behavior.\nLeave the approach open.",
+          instructions: ["Check results."],
+        },
+        custom: { instructions: ["First instruction.", "Another instruction."] },
+      },
+    }),
+  );
+  instructions(pi);
+  run("session_start");
+  const command = commands["model-instructions"];
+  await command("list");
+  assert.equal(
+    notices.at(-1),
+    [
+      "minimal — No extra instructions.",
+      "outcome (active) — Verify behavior. Leave the approach open.",
+      "custom — First instruction.",
+    ].join("\n"),
+  );
+  assert.equal(sm.getBranch().length, 0);
+  const sections = {};
+  run("before_agent_start", { systemPromptOptions: { sections } });
+  assert.equal(sections.model_instructions, "Check results.");
+  await command("use custom");
+  await command("list");
+  assert.match(notices.at(-1), /custom \(active\)/);
+  await command("toggle");
+  await command("list");
+  assert.match(notices.at(-1), /instructions are off/);
+  assert.doesNotMatch(notices.at(-1), /\(active\)/);
+});
+
 function contextHarness(t) {
   const h = harness(t);
   const { pi, run, ctx, sm } = h;

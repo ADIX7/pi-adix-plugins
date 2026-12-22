@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 interface Profile {
+  description?: string;
   text: string;
   source: string;
 }
@@ -35,7 +36,8 @@ export function load(paths: string[]) {
       const lines = [...(value.instructions ?? [])];
       if (value.file) lines.push(readFileSync(resolve(dirname(path), value.file), "utf8"));
       const text = [...new Set(lines.map((line) => line.trim()).filter(Boolean))].join("\n");
-      profiles.set(name, { text, source: path });
+      const description = typeof value.description === "string" ? value.description.trim() : undefined;
+      profiles.set(name, { text, source: path, description });
     }
     rules.unshift(...(config.rules ?? []));
   }
@@ -112,7 +114,17 @@ export default function modelInstructions(pi: ExtensionAPI) {
     description: "Show profile or list | use <name> | auto | toggle | reload | stats",
     handler: async (args, ctx) => {
       const [action, name] = args.trim().split(/\s+/);
-      if (action === "list") return ctx.ui.notify([...config.profiles.keys()].join(", "));
+      if (action === "list") {
+        const active = current(ctx).profile;
+        const lines = [...config.profiles].map(([id, profile]) => {
+          const summary = profile.description || profile.text.split("\n", 1)[0] || "No extra instructions.";
+          const line = summary.replace(/\s+/g, " ");
+          const label = config.enabled && id === active ? `${id} (active)` : id;
+          return `${label} — ${line.length > 96 ? line.slice(0, 95) + "…" : line}`;
+        });
+        if (!config.enabled) lines.unshift("Model instructions are off.");
+        return ctx.ui.notify(lines.join("\n"));
+      }
       if (action === "reload") reload(ctx);
       else if (action === "toggle") config.enabled = !config.enabled;
       else if (action === "auto") {
