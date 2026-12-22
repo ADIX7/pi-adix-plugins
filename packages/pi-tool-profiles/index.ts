@@ -14,11 +14,24 @@ function isProfile(value: unknown): value is Profile {
 const optional = /^(?:grep$|find$|ls$|mcp(?:__|$)|subagent(?:_|$)|intercom$|pi_claude_marketplace_)/;
 
 type Rule = { match: string[]; profile: Profile };
-function readRules(): Rule[] {
+const guidance = "Useful for parallel research, independent reviews, or isolating context-heavy work.";
+const controls = new Set([
+  "subagent_status",
+  "subagent_wait",
+  "subagent_steer",
+  "subagent_stop",
+  "subagent_resume",
+  "subagent_reply",
+]);
+interface Config {
+  rules?: Rule[];
+  delegation?: { visibility?: "standard" | "progressive"; guidance?: "original" | "aware" };
+}
+function readConfig(): Config {
   const path = join(getAgentDir(), "tool-profiles.json");
-  if (!existsSync(path)) return [];
+  if (!existsSync(path)) return {};
   try {
-    const { rules } = JSON.parse(readFileSync(path, "utf8"));
+    const { rules = [], delegation } = JSON.parse(readFileSync(path, "utf8"));
     if (
       !Array.isArray(rules) ||
       !rules.every(
@@ -29,10 +42,10 @@ function readRules(): Rule[] {
       )
     )
       throw Error("Invalid rules");
-    return rules;
+    return { rules, delegation };
   } catch {
-    console.warn("Invalid tool-profiles.json; ignoring model rules");
-    return [];
+    console.warn("Invalid tool-profiles.json; ignoring overrides");
+    return {};
   }
 }
 
@@ -42,9 +55,16 @@ function modelKey(ctx: ExtensionContext) {
 
 export default function toolProfiles(pi: ExtensionAPI) {
   const initial = process.env.PI_TOOL_PROFILE;
-  const rules = initial ? [] : readRules();
+  const config = readConfig();
+  const rules = initial ? [] : (config.rules ?? []);
+  const progressive = config.delegation?.visibility === "progressive";
+  const aware = config.delegation?.guidance === "aware";
+  let delegated = false;
+  let managing = false;
+  let hidden: string[] = [];
   const startup = isProfile(initial) ? initial : "standard";
-  const optedIn = startup !== "standard" || rules.some((rule) => rule.profile !== "standard");
+  const optedIn =
+    progressive || aware || startup !== "standard" || rules.some((rule) => rule.profile !== "standard");
   let source = initial && isProfile(initial) ? "environment" : "default";
   let override: Profile | undefined;
   const keep = new Set([
@@ -75,9 +95,17 @@ export default function toolProfiles(pi: ExtensionAPI) {
     refresh();
   }
   function restore(ctx: ExtensionContext) {
-    const saved = ctx.sessionManager
-      .getBranch()
-      .findLast((e) => e.type === "custom" && e.customType === entry);
+    const branch = ctx.sessionManager.getBranch();
+    delegated ||= branch.some(
+      (e) =>
+        (e.type === "message" &&
+          e.message.role === "toolResult" &&
+          (e.message.toolName === "subagent" ||
+            e.message.toolName === "subagent_workflow" ||
+            controls.has(e.message.toolName))) ||
+        (e.type === "custom_message" && e.customType === "subagent_supervisor_request"),
+    );
+    const saved = branch.findLast((e) => e.type === "custom" && e.customType === entry);
     const value = saved?.type === "custom" ? saved.data : undefined;
     override = isProfile(value) ? value : undefined;
     reset(ctx);
@@ -105,6 +133,7 @@ export default function toolProfiles(pi: ExtensionAPI) {
           `Thinking       ${level} (${level === configured ? `matches ${origin}` : `override or clamped; ${origin}: ${configured}`})`,
           `Instructions   ${status.instructions}`,
           `Tools          ${toolStatus()}`,
+          `Delegation     ${managing && active() ? (delegated ? "controls revealed" : "progressive") : "normal visibility policy"} · ${aware && active() ? "aware" : "original"}`,
           `Context        ${status.context}`,
           `Meter          ${status.meter}`,
           `Compaction     ${settings.compaction?.enabled === false ? "disabled" : "native enabled"}`,
@@ -116,11 +145,36 @@ export default function toolProfiles(pi: ExtensionAPI) {
   pi.events.on("adix:query-loadout", (event) => {
     const query = event as { loadout: string; hidden: string[] };
     query.loadout = effective();
-    if (optedIn) query.hidden = query.loadout === "standard" ? [discovery] : [...candidates.keys()];
+    if (optedIn && active()) query.hidden = hidden;
   });
   // Without explicit opt-in don't even register the extra tool.
   if (!optedIn) return;
-  pi.on("session_start", (_, ctx) => restore(ctx));
+  if (progressive) {
+    function revealControls() {
+      if (delegated) return;
+      delegated = true;
+      if (active()) refresh();
+    }
+    pi.on("message_start", ({ message }) => {
+      if (message.role === "custom" && message.customType === "subagent_supervisor_request") revealControls();
+    });
+    pi.on("tool_execution_start", ({ toolName }) => {
+      if (toolName === "subagent" || toolName === "subagent_workflow" || controls.has(toolName))
+        revealControls();
+    });
+    for (const name of [
+      "subagent:async-started",
+      "subagent:async-complete",
+      "task:subagent:lifecycle",
+      "subagent:control-event",
+    ])
+      pi.events.on(name, revealControls);
+  }
+  pi.on("session_start", (event, ctx) => {
+    // On a restored runtime there may be background runs outside the visible branch.
+    delegated = ["resume", "reload", "fork"].includes(event.reason);
+    restore(ctx);
+  });
   pi.on("session_tree", (_, ctx) => restore(ctx));
   pi.on("model_select", (_, ctx) => reset(ctx));
   pi.registerCommand("tool-profile", {
@@ -148,15 +202,27 @@ export default function toolProfiles(pi: ExtensionAPI) {
     parameters: Type.Object({ query: Type.String({ maxLength: 120 }) }),
     prepareLoadout(loadout) {
       candidates = new Map();
-      if (profile === "standard") return { hiddenDeclarations: [discovery] };
+      const launch = loadout.declared.find((t) => t.name === "subagent");
+      const descriptions =
+        aware && launch && !launch.description.startsWith(guidance)
+          ? { subagent: `${guidance} ${launch.description}` }
+          : undefined;
+      managing = progressive && !!launch && !loadout.declared.some((t) => t.name === "codemode");
       for (const { name, description } of loadout.declared) {
         if (keep.has(name) || revealed.has(name) || loadout.getPromptGuidelines(name).length) continue;
         // Leave Pi's own search results and codemode tools under their native lifecycle.
         const exposure = loadout.getExposure(name);
         if (exposure !== "direct" && exposure !== "model-only") continue;
-        if (profile === "shell-first" || optional.test(name)) candidates.set(name, description);
+        if ((progressive || config.delegation?.visibility === "standard") && /^subagent(?:_|$)/.test(name)) {
+          if (managing && (name === "subagent_workflow" || (!delegated && controls.has(name))))
+            candidates.set(name, description);
+          continue;
+        }
+        if (profile === "shell-first" || (profile === "lean" && optional.test(name)))
+          candidates.set(name, description);
       }
-      return { hiddenDeclarations: [...candidates.keys()] };
+      hidden = profile === "standard" && !candidates.size ? [discovery] : [...candidates.keys()];
+      return { hiddenDeclarations: hidden, descriptions };
     },
     async execute(_, { query }) {
       const term = query.trim().toLowerCase();
@@ -170,7 +236,7 @@ export default function toolProfiles(pi: ExtensionAPI) {
       const selected = exact ? [exact] : matches.slice(0, 5);
       let text = "No matching optional tools.";
       if (!term) text = names.join(", ").slice(0, 4000) || text;
-      else if (selected.length && active() && profile !== "standard") {
+      else if (selected.length && active()) {
         for (const name of selected) revealed.add(name);
         refresh();
         text = `Requested for next turn: ${selected.join(", ")}`;

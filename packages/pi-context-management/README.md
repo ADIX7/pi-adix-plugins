@@ -27,6 +27,10 @@ The model sees a separate short meter after completed tool batches. The original
 
 In review/autonomous mode the model can call `context_manage`: `inspect` lists largest results, `archive`/`restore` take `ids`, `shorten` takes `entries` of `{id,summary}`, `recall` takes an `id` and optional character `offset` and `limit`. Only completed plain text results in the retained active branch are eligible; user prompts, instructions, editing tools, management receipts and images aren't targets. Text in tool output, including file reads, can be compressed. Restore original evidence before relying on an uncertain summary. Edits apply at successful turn boundaries, not during execution. They affect future input only, not recorded history, past charges or files. Editing an early result can lose prefix-cache hits. Use `/tree` to return before an edit; native compaction can move evidence beyond this tool's restore boundary.
 
+## Child results
+
+With `pi-subagents`, the summary lists up to six observed child results, with role, model, status, output and duration when available. Combined durations are summed child work, not extra parent elapsed time. Incomplete totals are omitted. Background results arriving while idle get their own TUI entry. The observer uses structured tool results and session-matched async completions, deduplicated by reported run and child index. It does not launch, wait for or control agents. No child task, transcript, output body or file path is copied into the receipts. Missing or unstable IDs, detached jobs, nested work and providers without counters can limit coverage.
+
 ## Cache-aware inspection
 
 `{"action":"inspect"}` lists retained results by size. Position is the estimated token offset from the start of the retained projection as a percentage. The suffix includes the target and all later messages, including protected content. The header reports savings already in effect and the latest assistant's input cache-read share, or `unknown` without usable counters.

@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { breakdown, observeDelegation, type Observation } from "./delegation.ts";
 
 export interface Metrics {
   output: boolean;
@@ -54,6 +55,7 @@ function startRun() {
     timed: true,
     local: true,
     models: new Set<string>(),
+    children: [] as Observation[],
     status: "Completed",
   };
 }
@@ -77,6 +79,15 @@ const summaryType = "context-run-summary";
 export function registerMeter(pi: ExtensionAPI, metricsFor: (ctx: ExtensionContext) => Metrics) {
   let run: Run | undefined;
   let requestStart: number | undefined;
+  observeDelegation(
+    pi,
+    (rows) => {
+      if (!run) return false;
+      run.children.push(...rows);
+      return true;
+    },
+    duration,
+  );
   pi.registerEntryRenderer<{ text: string }>(summaryType, ({ data }, _, theme) => {
     if (typeof data?.text !== "string") return;
     return new Text(theme.fg("dim", data.text), 1, 0);
@@ -131,7 +142,10 @@ export function registerMeter(pi: ExtensionAPI, metricsFor: (ctx: ExtensionConte
       fields.push(`cache ${Math.round((100 * finished.cached) / finished.input)}%`);
     const usage = context(ctx);
     if (usage) fields.push(usage);
-    pi.appendEntry(summaryType, { text: `${heading}\n${[...counts, ...fields].join(" · ")}` });
+    const children = breakdown(finished.children, duration, metricsFor(ctx).output);
+    pi.appendEntry(summaryType, {
+      text: [heading, [...counts, ...fields].join(" · "), children].filter(Boolean).join("\n"),
+    });
   });
   return {
     begin() {

@@ -9,10 +9,10 @@ const base = ["bash", "read", "edit", "write", "tool_search", "context_manage", 
 const optional = ["grep", "find", "ls", "mcp__docs", "subagent", "intercom", "pi_claude_marketplace_list"];
 const extras = ["policy", "pinned", "custom", "mcp__native"];
 
-function fixture(t, profile, branch = [], rules = []) {
+function fixture(t, profile, branch = [], rules = [], delegation) {
   const dir = mkdtempSync(join(tmpdir(), "pi-loadout-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(join(dir, "tool-profiles.json"), JSON.stringify({ rules }));
+  writeFileSync(join(dir, "tool-profiles.json"), JSON.stringify({ rules, delegation }));
   for (const [key, value] of Object.entries({
     PI_CODING_AGENT_DIR: dir,
     PI_TOOL_PROFILE: profile,
@@ -41,15 +41,18 @@ function fixture(t, profile, branch = [], rules = []) {
   let tool,
     hidden = [];
   let active = [...base, ...optional, ...extras];
+  let descriptions;
   function apply() {
-    hidden =
+    const projection =
       !tool || !active.includes(tool.name)
-        ? []
+        ? { hiddenDeclarations: [] }
         : tool.prepareLoadout({
             declared: active.map((name) => ({ name, description: name === "grep" ? "search text" : name })),
             getPromptGuidelines: (name) => (name === "policy" ? ["mandatory"] : []),
             getExposure: (name) => (name === "mcp__native" ? "deferred" : "direct"),
-          }).hiddenDeclarations;
+          });
+    hidden = projection.hiddenDeclarations;
+    descriptions = projection.descriptions;
   }
   profiles({
     on: (key, fn) => {
@@ -77,9 +80,15 @@ function fixture(t, profile, branch = [], rules = []) {
       apply();
     },
   });
-  hooks.session_start?.({ reason: "resume" }, ctx);
+  hooks.session_start?.({ reason: "startup" }, ctx);
   return {
     branch,
+    description: () => descriptions?.subagent,
+    launch: () => hooks.tool_execution_start({ toolName: "subagent" }),
+    question: () =>
+      hooks.message_start({ message: { role: "custom", customType: "subagent_supervisor_request" } }),
+    resume: () => hooks.session_start({ reason: "resume" }, ctx),
+    signal: (key) => listeners[key](),
     visible: () => active.filter((name) => !hidden.includes(name)),
     restrict: (names) => {
       active = names;
@@ -134,6 +143,65 @@ test("model rules follow selection, allow manual overrides and report fallback w
   const env = fixture(t, "standard", [], rules);
   env.model("grace", "nested/id");
   assert.equal(env.analytics(), "standard");
+});
+
+test("progressive delegation retains supervision, exposes controls once, and never adds permissions", async (t) => {
+  const controls = [
+    "subagent_status",
+    "subagent_wait",
+    "subagent_steer",
+    "subagent_stop",
+    "subagent_resume",
+    "subagent_reply",
+  ];
+  const tools = [
+    ...base,
+    "intercom",
+    "profile_search",
+    "subagent",
+    "subagent_agents",
+    ...controls,
+    "subagent_workflow",
+  ];
+  const h = fixture(t, "standard", [], [], { visibility: "progressive" });
+  h.restrict(tools);
+  assert.equal(h.description(), undefined);
+  assert.deepEqual(
+    h.visible(),
+    tools.filter((name) => !controls.includes(name) && name !== "subagent_workflow"),
+  );
+  assert.equal(h.analytics(), "standard");
+  h.launch();
+  assert.deepEqual(h.visible(), tools.slice(0, -1));
+  h.model("grace", "local");
+  assert.deepEqual(h.visible(), tools.slice(0, -1));
+  await h.search("subagent_workflow");
+  assert(h.visible().includes("subagent_workflow"));
+  h.restrict(["read", "bash"]);
+  assert.deepEqual(h.visible(), ["read", "bash"]);
+  for (const trigger of [
+    (h) => h.resume(),
+    (h) => h.question(),
+    (h) => h.signal("subagent:async-started"),
+    (h) => h.signal("subagent:control-event"),
+  ]) {
+    const other = fixture(t, "", [], [], { visibility: "progressive" });
+    other.restrict(tools);
+    trigger(other);
+    assert(other.visible().includes("subagent_reply"));
+    assert(other.visible().includes("subagent_stop"));
+  }
+});
+
+test("awareness preserves the upstream description, adds one short sentence and no visible tool", (t) => {
+  const h = fixture(t, "", [], [], { guidance: "aware" });
+  assert.deepEqual(h.visible(), [...base, ...optional, ...extras]);
+  assert.match(
+    h.description(),
+    /^Useful for parallel research, independent reviews, or isolating context-heavy work\. subagent$/,
+  );
+  assert(h.description().length - "subagent".length < 90);
+  assert.equal(h.analytics(), "standard");
 });
 
 test("standard and invalid settings add no tool", (t) => {

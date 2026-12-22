@@ -18,6 +18,7 @@ const views = [
   "context",
   "overhead",
   "behavior",
+  "delegation",
   "ratings",
 ];
 const dimensions = ["selected", "harness", "context", "meter", "loadout", "schema", "experiment", "task"];
@@ -155,6 +156,20 @@ export function render(samples: Sample[], view: string) {
       `Plan edit/write attempts ${fmt(c.planAttempts)} · tool output ${fmt(c.outputChars)} characters`,
       `Changed prompts ${fmt(c.changed)} · no detected check ${fmt(c.unchecked)} (heuristic)`,
       `Tool calls per prompt p50/p90 ${c.median}/${c.p90} · median elapsed ${fmt(c.medianSeconds)}s`,
+    );
+  } else if (view === "delegation") {
+    const launches = samples.filter((s) => s.counts["tool:subagent"] || s.counts["tool:subagent_workflow"]);
+    const delegated = new Set(launches.map((s) => s.turn)).size;
+    const metric = (field: string) =>
+      c[`known:${field}`]
+        ? `${fmt(c[`child:${field}`])} (${c[`known:${field}`]}/${c.children} reported)`
+        : "unknown";
+    lines.push(
+      `Prompts with launch attempts ${delegated}/${c.turns} (${pct(delegated, c.turns)}) · ${launches.length} calls · ${fmt(c["tool:subagent_wait"])} waits`,
+      `${fmt(c.children)} observed child results · ${fmt(c["child:completed"])} completed · ${fmt(c["child:failed"])} failed · ${fmt(c["child:timeout"])} timed out · ${fmt(c["child:stopped"])} stopped`,
+      `Child requests ${metric("requests")} · input ${metric("input")} · output ${metric("output")}`,
+      `Requested parallel batches ${fmt(c.parallelBatches)} · explicit forks ${fmt(c.forkRequests)} · task/result chars ${fmt(c.handoffChars)}/${fmt(c.childResultChars)}`,
+      `Combined child ms ${metric("ms")} · median prompt elapsed ${fmt(c.medianSeconds)}s (not additive)`,
     );
   } else if (view === "ratings") {
     lines.push(...["good", "partial", "failed"].map((r) => `${r}: ${fmt(c[`rating:${r}`])}`));

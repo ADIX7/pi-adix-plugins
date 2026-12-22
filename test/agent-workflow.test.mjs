@@ -26,6 +26,7 @@ function harness(t) {
   });
   const sm = SessionManager.inMemory();
   const hooks = {},
+    listeners = {},
     commands = {},
     notices = [];
   const ctx = {
@@ -44,7 +45,13 @@ function harness(t) {
   };
   const pi = {
     on: (k, v) => {
-      hooks[k] = v;
+      const prior = hooks[k];
+      hooks[k] = prior
+        ? (...args) => {
+            prior(...args);
+            return v(...args);
+          }
+        : v;
     },
     registerCommand: (k, v) => {
       commands[k] = (args) => v.handler(args, ctx);
@@ -63,7 +70,14 @@ function harness(t) {
       pi.tools = names;
     },
     getFlag: () => false,
-    events: { emit() {}, on() {} },
+    events: {
+      emit(key, data) {
+        listeners[key]?.(data);
+      },
+      on(key, fn) {
+        listeners[key] = fn;
+      },
+    },
   };
   const run = (name, event = {}) => hooks[name](event, ctx);
   return { dir, sm, ctx, pi, commands, run, notices };
@@ -301,6 +315,67 @@ test("explicit budgets are informational; per-model fields and time units", (t) 
   run("agent_settled", {});
   assert.match(summaries()[1].data.text, /out 8200\/32k/);
   assert.equal(duration(3600100), "1h0m0s");
+});
+
+test("delegation receipts count parallel results once, independently of parent usage", (t) => {
+  const { pi, sm, begin, run, reply, summaries } = meterHarness(t);
+  const results = [0, 1].map((index) => ({
+    index,
+    agent: "scout",
+    model: "grace/demo",
+    exitCode: index,
+    task: "private task",
+    usage: { turns: 2, input: 90, output: 20 },
+    progressSummary: { durationMs: 2000 },
+  }));
+  const receipt = { runId: "r1", results, sessionId: sm.getSessionId(), summary: "private output" };
+  begin();
+  const assistant = reply(500, { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 }, "toolUse");
+  sm.appendMessage({
+    ...assistant,
+    content: [
+      {
+        type: "toolCall",
+        name: "subagent",
+        id: "launch",
+        arguments: { tasks: [{ task: "first", context: "fork" }, { task: "second" }] },
+      },
+    ],
+  });
+  run("tool_result", { toolName: "subagent", details: receipt });
+  pi.events.emit("subagent:async-complete", receipt);
+  run("tool_result", { toolName: "subagent_wait", details: { completions: [receipt] } });
+  sm.appendMessage({
+    role: "toolResult",
+    toolName: "subagent_wait",
+    content: [],
+    usage: { totalTokens: 220, output: 40 },
+  });
+  run("agent_settled", {});
+  const text = summaries()[0].data.text;
+  assert.match(text, /out 10/);
+  assert.match(text, /2 subagent results · 4 requests · out 40 · 4.0s combined/);
+  assert.match(text, /scout · grace\/demo · failed/);
+  run("session_start", { reason: "resume" });
+  pi.events.emit("subagent:async-complete", receipt);
+  pi.events.emit("subagent:async-complete", { ...receipt, sessionId: "another", runId: "other" });
+  const rows = sm.getBranch();
+  assert.equal(rows.filter((r) => r.customType === "context-delegation").length, 1);
+  assert.doesNotMatch(JSON.stringify(rows), /private task|private output/);
+  const samples = parse(
+    [sm.getHeader(), ...rows].map((x) => JSON.stringify(x)),
+    "",
+  ).samples;
+  const c = summarize(samples);
+  assert.equal(c.output, 10);
+  assert.equal(c["child:output"], 40);
+  assert.equal(c["child:failed"], 1);
+  assert.equal(c.parallelBatches, 1);
+  assert.equal(c.forkRequests, 1);
+  assert.equal(c.handoffChars, 11);
+  assert.match(render(samples, "delegation").join(" "), /4000|4,000/);
+  pi.events.emit("subagent:async-complete", { ...receipt, runId: "later" });
+  assert.equal(sm.getBranch().at(-1).data.standalone, true);
 });
 
 function contextHarness(t) {

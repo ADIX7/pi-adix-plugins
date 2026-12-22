@@ -243,6 +243,14 @@ export function parse(lines: string[], path: string): Report {
         )
           c.checks = 1;
         if (block.name === "context_manage" && block.arguments?.action === "recall") c.recalls = 1;
+        if (block.name === "subagent") {
+          const tasks = Array.isArray(block.arguments?.tasks) ? block.arguments.tasks : [block.arguments];
+          if (tasks.length > 1) c.parallelBatches = (c.parallelBatches ?? 0) + 1;
+          for (const task of tasks) {
+            if (task?.context === "fork") c.forkRequests = (c.forkRequests ?? 0) + 1;
+            if (typeof task?.task === "string") c.handoffChars = (c.handoffChars ?? 0) + task.task.length;
+          }
+        }
         const hash = key(`${block.name}:${JSON.stringify(block.arguments)}`);
         if (state.lastCall === hash) c.repeated = (c.repeated ?? 0) + 1;
         state.lastCall = hash;
@@ -270,7 +278,10 @@ export function parse(lines: string[], path: string): Report {
         c[`reason:${toolError(error)}`] = 1;
         if (++state.repeat >= 3) c.failureStreak = 1;
       } else state.repeat = 0;
-      if (msg.usage) addUsage(c, msg.usage, name === "subagent");
+      if (/^subagent(?:_workflow|_wait|_resume)?$/.test(name)) {
+        c.childResultChars = c.outputChars;
+        if (msg.usage) addUsage(c, msg.usage, true);
+      } else if (msg.usage) addUsage(c, msg.usage);
       continue;
     }
     if (msg?.role === "system") {
@@ -295,6 +306,21 @@ export function parse(lines: string[], path: string): Report {
       const overlap = e.data?.overlap;
       if (Number.isSafeInteger(overlap) && overlap >= 0 && overlap <= counts.cacheRead)
         state.cacheEstimate = { model, before: counts.cacheRead, overlap };
+    }
+    if (e.type === "custom" && e.customType === "context-delegation" && Array.isArray(e.data?.rows)) {
+      // Parent-side observations only. Never roll these into billed usage or child-log totals.
+      const c = create(state.sample).counts;
+      for (const row of e.data.rows) {
+        if (!row?.key) continue;
+        c.children = (c.children ?? 0) + 1;
+        if (["failed", "timeout", "stopped", "completed"].includes(row.status))
+          c[`child:${row.status}`] = (c[`child:${row.status}`] ?? 0) + 1;
+        for (const field of ["requests", "input", "output", "ms"]) {
+          if (!Number.isSafeInteger(row[field]) || row[field] < 0) continue;
+          c[`child:${field}`] = (c[`child:${field}`] ?? 0) + row[field];
+          c[`known:${field}`] = (c[`known:${field}`] ?? 0) + 1;
+        }
+      }
     }
     if (e.type === "context_edit") create(state.sample).counts.contextEdits = 1;
     if (e.customType === "context-meter") create(state.sample).counts.meterChars = length(e.data?.text);
@@ -399,7 +425,7 @@ export async function scan(dir: string, rebuild = false, extra?: string): Promis
         out.skipped++;
         continue;
       }
-      const stamp = `harness-v1-cache-pairs:${info.size}:${info.mtimeMs}`;
+      const stamp = `harness-v1-delegation:${info.size}:${info.mtimeMs}`;
       const cached = get.get(path, stamp);
       let report: Report;
       if (cached) report = JSON.parse(String(cached.data));

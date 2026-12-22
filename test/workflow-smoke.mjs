@@ -91,7 +91,7 @@ try {
         ...(instructionProfile === "test" ? ["-nc"] : []),
         ...extensions,
         "--tools",
-        "read,bash,edit,write,grep,find,ls,context_manage,profile_search",
+        "read,bash,edit,write,grep,find,ls,context_manage,profile_search,subagent,subagent_agents,subagent_wait,subagent_stop,subagent_reply,subagent_workflow",
         "--model",
         "mock/test",
         ...flags,
@@ -112,7 +112,12 @@ try {
     assert.equal(files.length, 1);
     const path = join(sessionDir, files[0]);
     const lines = (await readFile(path, "utf8")).split("\n");
-    const all = parse(lines, path).samples.filter((s) => s.counts.responses);
+    const samples = parse(lines, path).samples;
+    if (calls.length === 0 && requests.some((r) => JSON.stringify(r.messages).includes("fixture-child"))) {
+      assert.equal(samples.filter((s) => s.counts.children).length, 1);
+      assert.doesNotMatch(JSON.stringify(requests), /context-delegation/);
+    }
+    const all = samples.filter((s) => s.counts.responses);
     if (resume) assert(all.length > requests.length);
     const responses = resume ? all.slice(-requests.length) : all;
     assert.equal(responses.length, requests.length);
@@ -234,6 +239,36 @@ try {
     balanced.counts["section:model_instructions"] - outcome.counts["section:model_instructions"],
   );
   console.log(`Balanced → outcome: ${delta} fewer prompt characters, identical tool schema`);
+  // Fake launch and management tools: exercise real Pi loadouts without starting any children.
+  const fake = join(dir, "fake-children.ts");
+  await writeFile(
+    fake,
+    `export default function(pi) {
+    for (const name of ['subagent','subagent_agents','subagent_wait','subagent_stop','subagent_reply','subagent_workflow']) {
+      pi.registerTool({name,label:name,description:'upstream '+name,parameters:{type:'object',properties:{}},
+        async execute() {return {content:[{type:'text',text:'fixture-child '+name}],details:name==='subagent'?{runId:'test',results:[{agent:'scout',index:0,exitCode:0,usage:{turns:2,output:45}}]}:{}}}
+      });
+    }
+  }`,
+  );
+  extensions.push("-e", fake);
+  const [baseline] = await run();
+  await save("tool-profiles.json", { delegation: { guidance: "aware" } });
+  const [aware] = await run();
+  assert.equal(aware.counts.initialTools, baseline.counts.initialTools);
+  const added = aware.counts.descriptionChars - baseline.counts.descriptionChars;
+  assert(added > 0 && added < 90);
+  await save("tool-profiles.json", { delegation: { visibility: "progressive", guidance: "aware" } });
+  calls = [() => ["subagent", {}], () => ["subagent_wait", {}]];
+  await run();
+  assert(names(0).includes("subagent_agents") && !names(0).includes("subagent_wait"));
+  assert.match(
+    requests[0].tools.find((t) => t.function.name === "subagent").function.description,
+    /^Useful .*upstream subagent$/,
+  );
+  for (const name of ["subagent_wait", "subagent_stop", "subagent_reply"]) assert(names(1).includes(name));
+  assert.match(JSON.stringify(requests[2].messages.at(-1)), /fixture-child subagent_wait/);
+  console.log(`Delegation guidance adds ${added} characters; management reveal and wait passed`);
   console.log("Pi CLI: planning, feedback, instructions, meter, archive, restore and discovery passed");
 } finally {
   server.close();

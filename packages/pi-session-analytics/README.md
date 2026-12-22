@@ -14,6 +14,12 @@ Overhead separates initial per-prompt snapshots from recorded section/schema upd
 
 `/analytics context` sums estimated prior cache reads at risk alongside the observed change in cache-read tokens (next minus previous) for matched context-management turns. Only the immediate next assistant response on the branch counts, with usable usage and the same dispatched model, excluding errors, aborts and intervening compaction. Values belong to the next response. Negative change means fewer cache hits, not necessarily a loss caused by editing. Older logs without estimates do not contribute pairs.
 
+## Delegation
+
+`/analytics delegation agent=main` reports prompts with launch attempts (including failures), waits, requested parallel batches, explicit fork requests and handoff character counts. Filter with `model=`, `profile=` or `experiment=`. It cannot tell whether the user requested delegation; use separate experiment labels for controlled comparisons. Fork requests and character counts are proxies, not measured duplicate tokens or actual concurrency.
+
+New companion context-management receipts report available child requests, tokens, statuses and summed durations separately from parent usage. Parallel durations can overlap; they are not added to parent wall time. Missing receipts do not imply zero work. Results are attributed at observation time, which may be later than launch for background work. Use `agent=child` on usage reports for child logs, not the sum of receipts and logs.
+
 ## Auditing prompts
 
 `/analytics overhead profile=balanced` shows mean initial character counts after replaying section patches. The tools section is the in-prompt tool list; tool descriptions are counted separately **within** the serialized schema size. `model_instructions`, `plan_mode` and `plan_reminder` are named extension contributions. Skills and project context have separate counters. Unstructured content, separators and unrecognized sections go into `other`; the breakdown does not store section bodies or arbitrary section names. Earlier snapshots contribute to totals but not breakdown means. A zero means absent in the measured snapshots; no detailed snapshots means unavailable. Counts are UTF-16 code units, not tokens, costs or guarantees about the final provider payload.
