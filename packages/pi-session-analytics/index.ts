@@ -190,7 +190,10 @@ function recordHarness(pi: ExtensionAPI) {
     const user = messages.findLast((m) => m.role === "user")?.timestamp;
     if (user !== lastUser) previous = "";
     lastUser = user;
-    const tools = getCurrentTools(messages);
+    const projection = { loadout: tag(process.env.PI_ANALYTICS_LOADOUT), hidden: [] as string[] };
+    pi.events.emit("adix:query-loadout", projection);
+    const hidden = new Set(projection.hidden);
+    const tools = getCurrentTools(messages).filter((tool) => !hidden.has(tool.name));
     const schema = JSON.stringify(tools);
     const data = {
       version: 1,
@@ -200,7 +203,7 @@ function recordHarness(pi: ExtensionAPI) {
       context,
       meter,
       schema: createHash("sha256").update(schema).digest("hex").slice(0, 12),
-      loadout: tag(process.env.PI_ANALYTICS_LOADOUT),
+      loadout: tag(projection.loadout),
       experiment: tag(process.env.PI_ANALYTICS_EXPERIMENT),
       task: tag(process.env.PI_ANALYTICS_TASK),
     };

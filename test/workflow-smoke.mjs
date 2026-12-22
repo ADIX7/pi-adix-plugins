@@ -1,7 +1,7 @@
 // Manual offline integration test: use installed Pi against a loopback-only fake provider.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, writeFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -58,35 +58,55 @@ try {
     defaultProfile: "test",
     profiles: { test: { instructions: ["profile-marker"] } },
   });
-  const extensions = ["plan-custom", "model-instructions", "context-management", "session-analytics"].flatMap(
-    (n) => ["-e", resolve(import.meta.dirname, `../packages/pi-${n}`)],
-  );
+  const extensions = [
+    "plan-custom",
+    "model-instructions",
+    "context-management",
+    "session-analytics",
+    "tool-profiles",
+  ].flatMap((n) => ["-e", resolve(import.meta.dirname, `../packages/pi-${n}`)]);
+  let profile = "standard",
+    runId = 0,
+    resume = false;
   async function run(...flags) {
     requests.length = 0;
+    if (!resume) runId++;
+    const sessionDir = join(dir, `sessions-${runId}`);
     const execution = promisify(execFile)(
       "pi",
       [
         "--offline",
-        "--session",
-        join(dir, `${flags.length}.jsonl`),
+        "--session-dir",
+        sessionDir,
+        ...(resume ? ["--continue"] : []),
         "-ne",
         "-nc",
         ...extensions,
+        "--tools",
+        "read,bash,edit,write,grep,find,ls,context_manage,profile_search",
         "--model",
         "mock/test",
         ...flags,
         "-p",
         "test",
       ],
-      { cwd: dir, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: dir }, timeout: 20000 },
+      {
+        cwd: dir,
+        env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: dir, PI_TOOL_PROFILE: profile },
+        timeout: 20000,
+      },
     );
     execution.child.stdin.end();
     const { stdout, stderr } = await execution;
     assert.match(stdout, /done/);
     assert.doesNotMatch(stderr, /error/i);
-    const path = join(dir, `${flags.length}.jsonl`);
+    const files = (await readdir(sessionDir)).filter((f) => f.endsWith(".jsonl"));
+    assert.equal(files.length, 1);
+    const path = join(sessionDir, files[0]);
     const lines = (await readFile(path, "utf8")).split("\n");
-    const responses = parse(lines, path).samples.filter((s) => s.counts.responses);
+    const all = parse(lines, path).samples.filter((s) => s.counts.responses);
+    if (resume) assert(all.length > requests.length);
+    const responses = resume ? all.slice(-requests.length) : all;
     assert.equal(responses.length, requests.length);
     assert.equal(responses.filter((s) => s.counts.snapshots).length, 1);
     for (const s of responses) {
@@ -96,6 +116,8 @@ try {
       assert.match(s.profile, /^test@/);
     }
     assert.doesNotMatch(JSON.stringify(requests), /analytics-harness|analytics-outcome/);
+    assert.equal(responses[0].counts.initialTools, requests[0].tools.length);
+    return responses;
   }
   calls = [() => ["edit", {}]];
   await run("--plan");
@@ -124,7 +146,36 @@ try {
   assert.match(JSON.stringify(requests[1].messages.at(-1)), /ctx ~/);
   assert(!JSON.stringify(requests[3].messages).includes(marker));
   assert(JSON.stringify(requests[4].messages).includes(marker));
-  console.log("Pi CLI: planning, feedback, instructions, meter, archive and restore passed");
+  const names = (i) => requests[i].tools.map((t) => t.function.name);
+  const size = () => JSON.stringify(requests[0].tools).length;
+  const standard = size();
+  assert(names(0).includes("ls") && !names(0).includes("profile_search"));
+  profile = "lean";
+  calls = [() => ["profile_search", { query: "ls" }], () => ["ls", { path: "." }]];
+  const lean = await run();
+  assert.equal(lean[0].loadout, "lean");
+  assert(names(0).includes("profile_search") && !names(0).includes("ls"));
+  assert(names(1).includes("ls"));
+  assert.notEqual(lean[0].schema, lean[1].schema);
+  assert.match(JSON.stringify(requests[2].messages.at(-1)), /test\.txt/);
+  assert(size() < standard);
+  console.log(`Initial tool schema characters: standard ${standard}, lean ${size()}`);
+  resume = true;
+  const resumed = await run();
+  assert.equal(resumed[0].schema, lean[0].schema);
+  assert(!names(0).includes("ls"));
+  resume = false;
+  profile = "shell-first";
+  const shell = await run();
+  assert.equal(shell[0].loadout, "shell-first");
+  for (const name of ["read", "bash", "edit", "write", "profile_search", "context_manage"])
+    assert(names(0).includes(name));
+  await run("--plan");
+  assert(!names(0).includes("write") && !names(0).includes("edit"));
+  const strict = await run("--plan-strict");
+  assert.equal(strict[0].loadout, "standard");
+  assert(!names(0).includes("profile_search") && names(0).includes("ls"));
+  console.log("Pi CLI: planning, feedback, instructions, meter, archive, restore and discovery passed");
 } finally {
   server.close();
   await rm(dir, { recursive: true, force: true });
