@@ -2,7 +2,6 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, matchesGlob } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { registerDelegationPolicy } from "./delegation-registration.ts";
 
 const discovery = "profile_search";
 const entry = "adix-tool-profile";
@@ -11,8 +10,8 @@ type Profile = (typeof profiles)[number];
 function isProfile(value: unknown): value is Profile {
   return profiles.some((p) => p === value);
 }
-
-const optional = /^(?:grep$|find$|ls$|mcp(?:__|$)|subagent(?:_|$)|intercom$|pi_claude_marketplace_)/;
+// Subagent tools are never hidden by profiles; only the delegation experiment defers them.
+const optional = /^(?:grep$|find$|ls$|mcp(?:__|$)|intercom$|pi_claude_marketplace_)/;
 
 type Rule = { match: string[]; profile: Profile };
 const guidance = "Useful for parallel research, independent reviews, or isolating context-heavy work.";
@@ -29,10 +28,6 @@ interface Config {
   delegation?: {
     visibility?: "standard" | "progressive";
     guidance?: "original" | "aware";
-    policy?: {
-      sameProvider?: boolean;
-      providers?: Record<string, { allowAllModels?: boolean; tiers?: unknown[] }>;
-    };
   };
 }
 function readConfig(): Config {
@@ -66,7 +61,6 @@ function modelKey(ctx: ExtensionContext) {
 export default function toolProfiles(pi: ExtensionAPI) {
   const initial = process.env.PI_TOOL_PROFILE;
   const config = readConfig();
-  const childPolicy = registerDelegationPolicy(pi, config.delegation?.policy);
   const rules = initial ? [] : (config.rules ?? []);
   const progressive = config.delegation?.visibility === "progressive";
   const aware = config.delegation?.guidance === "aware";
@@ -136,13 +130,6 @@ export default function toolProfiles(pi: ExtensionAPI) {
       const perModel = settings.modelThinkingLevels?.[model];
       const configured = perModel ?? settings.defaultThinkingLevel ?? "medium";
       const origin = perModel ? "model default" : "global default";
-      const providerPolicy = config.delegation?.policy?.providers?.[ctx.model?.provider ?? ""];
-      const ceiling =
-        providerPolicy?.allowAllModels === true
-          ? "all physical models"
-          : providerPolicy?.tiers?.length
-            ? "tier ceiling"
-            : "parent model only";
       const status = { model, instructions: "unknown", context: "unknown", meter: "unknown" };
       pi.events.emit("adix:query-harness", status);
       ctx.ui.notify(
@@ -151,10 +138,6 @@ export default function toolProfiles(pi: ExtensionAPI) {
           `Thinking       ${level} (${level === configured ? `matches ${origin}` : `override or clamped; ${origin}: ${configured}`})`,
           `Instructions   ${status.instructions}`,
           `Tools          ${toolStatus()}`,
-          `Delegation     ${managing && active() ? (delegated ? "controls revealed" : "progressive") : "normal visibility policy"} · ${aware && active() ? "aware" : "original"}`,
-          ...(config.delegation?.policy?.sameProvider
-            ? [`Child policy   same provider · ${ceiling} · inherit on violation (${childPolicy()})`]
-            : []),
           `Context        ${status.context}`,
           `Meter          ${status.meter}`,
           `Compaction     ${settings.compaction?.enabled === false ? "disabled" : "native enabled"}`,
@@ -234,8 +217,9 @@ export default function toolProfiles(pi: ExtensionAPI) {
         // Leave Pi's own search results and codemode tools under their native lifecycle.
         const exposure = loadout.getExposure(name);
         if (exposure !== "direct" && exposure !== "model-only") continue;
-        if ((progressive || config.delegation?.visibility === "standard") && /^subagent(?:_|$)/.test(name)) {
-          if (managing && (name === "subagent_workflow" || (!delegated && controls.has(name))))
+        // Profiles never hide subagent tools; only progressive visibility defers management tools.
+        if (/^subagent(?:_|$)/.test(name)) {
+          if (progressive && managing && (name === "subagent_workflow" || (!delegated && controls.has(name))))
             candidates.set(name, description);
           continue;
         }

@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createPolicy, validatePolicy, type Policy } from "./delegation-policy.ts";
 
-const source = "adix-tool-profiles";
+const source = "adix-subagent-policy";
 const fork = "@adix7/pi-subagents";
 const childPath = fileURLToPath(new URL("./delegation-child.ts", import.meta.url));
 const launchTools = new Set(["subagent", "subagent_workflow", "subagent_resume"]);
@@ -23,8 +23,15 @@ type RequiredExtensionsAPI = {
 };
 
 export function readPolicyConfig(): unknown {
-  const path = join(getAgentDir(), "tool-profiles.json");
-  return existsSync(path) ? JSON.parse(readFileSync(path, "utf8"))?.delegation?.policy : undefined;
+  const path = join(getAgentDir(), "pi-subagent-policy.json");
+  if (!existsSync(path)) return undefined;
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    // Fail loud at session start instead of silently permitting unpoliced launches.
+    console.warn("Invalid pi-subagent-policy.json; treating the configured policy as unusable");
+    return {};
+  }
 }
 
 /** Resolve both APIs from one package, not two potentially different copies. */

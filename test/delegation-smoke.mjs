@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 const packages = process.env.PI_POLICY_PACKAGES || join(homedir(), ".pi/agent/npm/node_modules/@adix7");
 const plugin = join(packages, "pi-subagents");
-const profiles = join(packages, "pi-tool-profiles");
+const policy = join(packages, "pi-subagent-policy");
 const dir = mkdtempSync(join(tmpdir(), "pi-delegate-"));
 const requests = [];
 const leafModels = [];
@@ -68,17 +68,13 @@ try {
     models: ids.map((id) => ({ id, name: id, contextWindow: 64000, maxTokens: 4096 })),
   });
   save("models.json", { providers: { mock: provider("sol", "terra", "astra"), other: provider("foreign") } });
-  save("tool-profiles.json", {
-    delegation: {
-      policy: {
-        sameProvider: true,
-        onViolation: "inherit",
-        providers: {
-          mock: {
-            fallbackTier: "sol",
-            tiers: ["terra", "sol", "astra"].map((name) => ({ name, models: [name] })),
-          },
-        },
+  save("pi-subagent-policy.json", {
+    sameProvider: true,
+    onViolation: "inherit",
+    providers: {
+      mock: {
+        fallbackTier: "sol",
+        tiers: ["terra", "sol", "astra"].map((name) => ({ name, models: [name] })),
       },
     },
   });
@@ -98,7 +94,7 @@ try {
     "-e",
     resolve(import.meta.dirname, "../packages/pi-context-management"),
     "-e",
-    profiles,
+    policy,
     "-e",
     plugin,
     "--model",

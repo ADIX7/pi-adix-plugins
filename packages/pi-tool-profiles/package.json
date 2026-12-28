@@ -6,7 +6,7 @@
   "license": "UNLICENSED",
   "engines": { "node": ">=24" },
   "keywords": ["pi-package"],
-  "files": ["index.ts", "delegation-policy.ts", "delegation-registration.ts", "delegation-child.ts"],
+  "files": ["index.ts"],
   "pi": { "extensions": ["./index.ts"] },
   "peerDependencies": { "@earendil-works/pi-coding-agent": "*" }
 }

@@ -6,7 +6,9 @@ import { join } from "node:path";
 import profiles from "../packages/pi-tool-profiles/index.ts";
 
 const base = ["bash", "read", "edit", "write", "tool_search", "context_manage", "contact_supervisor"];
-const optional = ["grep", "find", "ls", "mcp__docs", "subagent", "intercom", "pi_claude_marketplace_list"];
+const optional = ["grep", "find", "ls", "mcp__docs", "intercom", "pi_claude_marketplace_list"];
+// Profiles must never hide subagent tools.
+const protectedTools = ["subagent"];
 const extras = ["policy", "pinned", "custom", "mcp__native"];
 
 function fixture(t, profile, branch = [], rules = [], delegation) {
@@ -40,7 +42,7 @@ function fixture(t, profile, branch = [], rules = [], delegation) {
   };
   let tool,
     hidden = [];
-  let active = [...base, ...optional, ...extras];
+  let active = [...base, ...optional, ...protectedTools, ...extras];
   let descriptions;
   function apply() {
     const projection =
@@ -195,7 +197,7 @@ test("progressive delegation retains supervision, exposes controls once, and nev
 
 test("awareness preserves the upstream description, adds one short sentence and no visible tool", (t) => {
   const h = fixture(t, "", [], [], { guidance: "aware" });
-  assert.deepEqual(h.visible(), [...base, ...optional, ...extras]);
+  assert.deepEqual(h.visible(), [...base, ...optional, ...protectedTools, ...extras]);
   assert.match(
     h.description(),
     /^Useful for parallel research, independent reviews, or isolating context-heavy work\. subagent$/,
@@ -207,15 +209,17 @@ test("awareness preserves the upstream description, adds one short sentence and 
 test("standard and invalid settings add no tool", (t) => {
   for (const value of ["standard", "typo", ""]) {
     const h = fixture(t, value);
-    assert.deepEqual(h.visible(), [...base, ...optional, ...extras]);
+    assert.deepEqual(h.visible(), [...base, ...optional, ...protectedTools, ...extras]);
     assert.equal(h.analytics(), "standard");
   }
 });
 
 test("lean discovery is additive until a model switch; standard never re-enables restricted tools", async (t) => {
   const h = fixture(t, "lean");
-  assert.deepEqual(h.visible(), [...base, ...extras, "profile_search"]);
-  assert.match(await h.search(""), /intercom/);
+  assert.deepEqual(h.visible(), [...base, ...protectedTools, ...extras, "profile_search"]);
+  const listed = await h.search("");
+  assert.match(listed, /intercom/);
+  assert(!listed.includes("subagent"), "subagent must not be a profile_search candidate");
   assert.equal(h.analytics(), "lean");
   await h.search("search text");
   assert(h.visible().includes("grep"));
@@ -239,7 +243,7 @@ test("resume and tree restore the selected policy, not an executable tool snapsh
   assert(h.visible().includes("custom"));
   const resumed = fixture(t, "lean", h.branch);
   assert.equal(resumed.analytics(), "shell-first");
-  assert.deepEqual(resumed.visible(), [...base, "policy", "pinned", "mcp__native", "profile_search"]);
+  assert.deepEqual(resumed.visible(), [...base, ...protectedTools, "policy", "pinned", "mcp__native", "profile_search"]);
   resumed.branch.length = 0;
   resumed.tree();
   assert.equal(resumed.analytics(), "lean");

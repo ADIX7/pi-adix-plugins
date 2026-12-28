@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createPolicy, decide, validatePolicy } from "../packages/pi-tool-profiles/delegation-policy.ts";
-import profiles from "../packages/pi-tool-profiles/index.ts";
-import child from "../packages/pi-tool-profiles/delegation-child.ts";
+import { createPolicy, decide, validatePolicy } from "../packages/pi-subagent-policy/delegation-policy.ts";
+import policy from "../packages/pi-subagent-policy/index.ts";
+import child from "../packages/pi-subagent-policy/delegation-child.ts";
 
 const groups = [["luna", "haiku"], ["terra"], ["sol", "sonnet"], ["opus"], ["astra", "fable"]];
 const providers = {
@@ -117,7 +117,7 @@ for (const source of [false, true]) test(`register, restart and dispose via ${so
   const dir = mkdtempSync(join(tmpdir(), "pi-policy-config-"));
   const packageDir = join(dir, source ? "source" : "npm/node_modules/@adix7/pi-subagents");
   mkdirSync(packageDir, { recursive: true });
-  const keys = ["PI_CODING_AGENT_DIR", "PI_SUBAGENT_CHILD", "PI_TOOL_PROFILE"];
+  const keys = ["PI_CODING_AGENT_DIR", "PI_SUBAGENT_CHILD"];
   const old = Object.fromEntries(keys.map((name) => [name, process.env[name]]));
   const state = { policies: new Map(), required: new Map() };
   globalThis.__adixPolicyFixture = state;
@@ -147,18 +147,16 @@ for (const source of [false, true]) test(`register, restart and dispose via ${so
     registry.set(entry.sessionId, entry);
     return { dispose() { registry.delete(entry.sessionId); } };
   }`);
-  writeFileSync(join(dir, "tool-profiles.json"), JSON.stringify({
-    delegation: { policy: { ...config, ...(source ? { subagentsPackage: "source" } : {}) } },
-  }));
+  writeFileSync(join(dir, "pi-subagent-policy.json"), JSON.stringify({ ...config, ...(source ? { subagentsPackage: "source" } : {}) }));
   const parent = runtime("parent");
-  profiles(parent.pi);
+  policy(parent.pi);
   assert.equal(parent.hooks.tool_call({ toolName: "subagent" }).block, true);
   await parent.start();
   assert.equal(parent.hooks.tool_call({ toolName: "subagent" }), undefined);
   const required = state.required.get("parent");
   assert.equal(required.requireForAllRunners, true);
   assert.deepEqual(required.extensions, [{
-    id: "adix-tool-profiles", path: fileURLToPath(new URL("../packages/pi-tool-profiles/delegation-child.ts", import.meta.url)),
+    id: "adix-subagent-policy", path: fileURLToPath(new URL("../packages/pi-subagent-policy/delegation-child.ts", import.meta.url)),
   }]);
   const call = (sessionId, parent, candidate) => state.policies.get(sessionId).policy({
     agent: "checker", candidate, parentModel: get(parent), availableModels: catalog,
@@ -173,7 +171,7 @@ for (const source of [false, true]) test(`register, restart and dispose via ${so
 
   process.env.PI_SUBAGENT_CHILD = "1";
   const ambient = runtime("child");
-  profiles(ambient.pi);
+  policy(ambient.pi);
   await ambient.start();
   assert.equal(state.policies.has("child"), false);
   const nested = runtime("child");
@@ -199,11 +197,9 @@ test("an explicitly configured but unavailable fork blocks launches, not unrelat
     if (childEnv !== undefined) process.env.PI_SUBAGENT_CHILD = childEnv;
     rmSync(dir, { recursive: true, force: true });
   });
-  writeFileSync(join(dir, "tool-profiles.json"), JSON.stringify({
-    delegation: { policy: { ...config, subagentsPackage: "missing" } },
-  }));
+  writeFileSync(join(dir, "pi-subagent-policy.json"), JSON.stringify({ ...config, subagentsPackage: "missing" }));
   const parent = runtime("parent");
-  profiles(parent.pi);
+  policy(parent.pi);
   await parent.start();
   assert.match(parent.notices[0][0], /policy unavailable/);
   for (const toolName of ["subagent", "subagent_workflow", "subagent_resume"]) {

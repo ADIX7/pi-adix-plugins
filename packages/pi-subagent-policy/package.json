@@ -1,0 +1,12 @@
+{
+  "name": "@adix7/pi-subagent-policy",
+  "description": "Optional model policy for Pi subagent delegation.",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "UNLICENSED",
+  "engines": { "node": ">=24" },
+  "keywords": ["pi-package"],
+  "files": ["index.ts", "delegation-policy.ts", "delegation-registration.ts", "delegation-child.ts"],
+  "pi": { "extensions": ["./index.ts"] },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "*" }
+}
