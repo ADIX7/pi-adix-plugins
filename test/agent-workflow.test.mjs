@@ -60,8 +60,10 @@ function harness(t) {
     registerEntryRenderer: (_, render) => {
       pi.renderEntry = render;
     },
+    tools: {},
     registerTool: (d) => {
-      pi.tool = d;
+      pi.tools[d.name] = d;
+      pi.tool ??= d;
     },
     registerFlag() {},
     registerShortcut() {},

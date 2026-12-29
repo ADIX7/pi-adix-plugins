@@ -172,11 +172,13 @@ export function registerMeter(pi: ExtensionAPI, metricsFor: (ctx: ExtensionConte
       run = undefined;
       requestStart = undefined;
     },
-    stamp(ctx: ExtensionContext, share?: string) {
+    stamp(ctx: ExtensionContext, share?: string, marks?: string) {
       const usage = context(ctx);
       if (!usage) return;
       const { time, fields } = resources(run ?? startRun(), metricsFor(ctx));
-      return `[${[usage, `cache ${share ?? "unknown"}`, time, ...fields].join(" | ")}]`;
+      const parts = [usage, `cache ${share ?? "unknown"}`, time, ...fields];
+      if (marks) parts.push(marks);
+      return `[${parts.join(" | ")}]`;
     },
   };
 }

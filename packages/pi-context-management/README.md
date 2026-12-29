@@ -1,17 +1,26 @@
 # Pi context management
 
-Install `pi install npm:@adix7/pi-context-management` (Pi 1.10, Node 24). No secondary model, transcript copy or compaction override. Avoid running multiple context editors together.
+Install `pi install npm:@adix7/pi-context-management` (Pi 1.10, Node 24). No secondary model, transcript copy or compaction prompt override; compaction uses Pi's native summarizer. Avoid running multiple context editors together.
 
-`/context-management` shows mode, reduced entries and estimated active savings. Add `off`, `observe` (default, meter only), `review` (approve each batch, denied without UI), `autonomous`, or `auto` (resume configured modes). Changes take effect on the next prompt. Off stops new edits, not existing edits.
+`/context-management` shows mode, preset, reduced entries and estimated active savings. Add `off`, `observe` (default, meter only), `review` (approve each batch, denied without UI), `autonomous`, or `auto` (resume configured modes). Select a reminder preset with `preset <name>`; `preset auto` clears the override and returns to the tier table. Changes take effect on the next prompt. Off stops new edits and reminders, not existing edits.
 
 Optional `~/.pi/agent/context-management.json` (first matching selected provider/model; `*` includes `/`):
 
 ```json
 {
   "default": { "mode": "observe", "meter": true },
-  "rules": [{ "match": ["local/*"], "mode": "review" }]
+  "rules": [{ "match": ["local/*"], "mode": "review" }],
+  "compactionLimit": [
+    { "context_limit": 128000, "reminders": { "notice": 60000, "warning": 80000, "force": 105000 } },
+    { "context_limit": 262144, "reminders": { "notice": 0.5, "warning": 0.7, "force": 0.9 } }
+  ],
+  "presets": [
+    { "name": "small_context", "reminders": { "notice": 60000, "warning": 80000, "force": 105000 } }
+  ]
 }
 ```
+
+Reminder values are shares when `0 < value <= 1` and absolute tokens otherwise; each set must be ordered notice ≤ warning ≤ force. Tiers are keyed by context window: the smallest `context_limit` at or above the active window wins, falling back to the largest tier. A selected preset replaces the table until `preset auto`.
 
 ## Run statistics
 
@@ -25,7 +34,13 @@ The model sees a separate short meter after completed tool batches. The original
 - `tok/s avg` is reported only for timed Grace requests. It divides output by cumulative request wall time from turn start to assistant completion, including prefill and transport but excluding tool execution. It is not server decode speed.
 - Set positive integer `PI_METER_SECONDS` and/or `PI_METER_OUTPUT_TOKENS` before launching Pi to display elapsed/limit and output/limit. Neither limit is inferred or enforced. No price estimate is made.
 
-In review/autonomous mode the model can call `context_manage`: `inspect` lists largest results, `archive`/`restore` take `ids`, `shorten` takes `entries` of `{id,summary}`, `recall` takes an `id` and optional character `offset` and `limit`. Only completed plain text results in the retained active branch are eligible; user prompts, instructions, editing tools, management receipts and images aren't targets. Text in tool output, including file reads, can be compressed. Restore original evidence before relying on an uncertain summary. Edits apply at successful turn boundaries, not during execution. They affect future input only, not recorded history, past charges or files. Editing an early result can lose prefix-cache hits. Use `/tree` to return before an edit; native compaction can move evidence beyond this tool's restore boundary.
+## Self-compaction and thresholds
+
+With reminder thresholds configured and mode not `off`, the model receives one custom-message reminder per crossed threshold, re-armed when usage drops back below it: `notice` suggests managing working context, `warning` asks for a natural stopping point, and `force` blocks every tool except `context_manage` and `self_compact` and starts compaction automatically. The resolved limits ride along in the meter stamp (`limits 60k/80k/105k`). Reminders and the force gate are opt-in: without `compactionLimit` or a preset nothing fires.
+
+In any mode except `off` the model can call `self_compact` with a `note` (and optional `instructions` focus for the summary). The tool queues at the successful turn boundary: the note is appended as a custom message that survives the summary, then Pi's native compaction runs. Compaction does not edit tool results, so it stays available in observe mode; review/autonomous add `context_manage` on top:
+
+`context_manage` actions: `inspect` lists largest results, `archive`/`restore` take `ids`, `shorten` takes `entries` of `{id,summary}`, `recall` takes an `id` and optional character `offset` and `limit`. Only completed plain text results in the retained active branch are eligible; user prompts, instructions, editing tools, management receipts and images aren't targets. Text in tool output, including file reads, can be compressed. Restore original evidence before relying on an uncertain summary. Edits apply at successful turn boundaries, not during execution. They affect future input only, not recorded history, past charges or files. Editing an early result can lose prefix-cache hits. Use `/tree` to return before an edit; native compaction can move evidence beyond this tool's restore boundary.
 
 ## Child results
 
