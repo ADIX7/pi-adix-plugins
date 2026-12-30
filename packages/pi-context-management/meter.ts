@@ -20,6 +20,10 @@ function tokens(n: number) {
   return n < 10000 ? String(n) : compact.format(n).replace("K", "k");
 }
 
+export function clock(date = new Date()) {
+  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+}
+
 export function duration(ms: number) {
   if (ms < 1000) return `${Math.round(ms)}ms`;
   if (ms < 59950) return `${(ms / 1000).toFixed(1)}s`;
@@ -147,7 +151,7 @@ export function registerMeter(pi: ExtensionAPI, metricsFor: (ctx: ExtensionConte
     if (!finished || ctx.mode !== "tui") return;
     const { time, fields } = resources(finished, metricsFor(ctx));
     const status = aborted ? "Aborted" : finished.requests ? finished.status : "Stopped";
-    const heading = [`${status} in ${time}`, ...finished.models].join(" · ");
+    const heading = [`${status} in ${time}`, clock(), ...finished.models].join(" · ");
     const counts = [`${finished.requests} request${finished.requests === 1 ? "" : "s"}`];
     if (finished.tools) counts.push(`${finished.tools} tool${finished.tools === 1 ? "" : "s"}`);
     if (finished.completeCache && finished.input)

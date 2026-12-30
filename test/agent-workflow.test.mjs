@@ -253,7 +253,7 @@ test("TUI summary counts the final answer once, weights cache and excludes tool 
   run("agent_settled", { aborted: false });
   assert.equal(summaries().length, 1);
   const [summary] = summaries();
-  assert.match(summary.data.text, /Completed in 8.0s · grace\/physical · high/);
+  assert.match(summary.data.text, /Completed in 8.0s · \d{2}:\d{2} · grace\/physical · high/);
   assert.match(summary.data.text, /2 requests · 2 tools · out 150 · 50.0 tok\/s avg · cache 30%/);
   assert.equal(sm.buildSessionProjection().entries.flatMap((e) => e.messages).length, 0);
   run("session_tree");
