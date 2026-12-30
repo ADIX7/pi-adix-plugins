@@ -1,7 +1,7 @@
 {
   "name": "@adix7/pi-context-management",
   "description": "Branch-local, model-directed tool result archiving for Pi.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "license": "UNLICENSED",
   "keywords": ["pi-package"],
