@@ -11,5 +11,6 @@
   "exports": {
     ".": "./index.ts",
     "./swarm-policy": "./swarm-policy.ts"
-  }
+  },
+  "publishConfig": { "access": "public" }
 }
