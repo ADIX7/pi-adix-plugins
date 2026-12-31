@@ -1,0 +1,15 @@
+{
+  "name": "@adix7/pi-swarm-policy",
+  "description": "Optional tiered model policy for pi-messenger-swarm spawns.",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "UNLICENSED",
+  "engines": { "node": ">=24" },
+  "keywords": ["pi-package"],
+  "files": ["index.ts", "swarm-policy.ts"],
+  "main": "./index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./swarm-policy": "./swarm-policy.ts"
+  }
+}
